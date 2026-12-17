@@ -1,16 +1,14 @@
 # Stardive · iPhone 任务执行与界面验证
 
-基于 [DanielOu1208/stardive](https://github.com/DanielOu1208/stardive) 修改，保留上游提交历史、[Apache 2.0 许可证](LICENSE) 和 [NOTICE](NOTICE)。[原版说明](README.upstream.md) 供查阅上游架构和安装细节，模型配置与交互以本页为准。
+## 真机录屏 · 搜索 App 逐城查询 → 新建备忘录 · 47.99 秒
 
-## 三城出行规划 · 47.99 秒
+**[下载完整原速录屏 MP4](https://raw.githubusercontent.com/xiaomiaiazhao-tech/stardive/main/docs/demos/weekend-4799/trip.mp4)**　·　[查看新笔记](docs/demos/weekend-4799/trip-note.jpg)　·　[查看执行报告](docs/demos/weekend-4799/trip-report.jpg)
 
-> 查一下北京、杭州、上海这个周末的天气，选一个城市安排半日游，把攻略存到一条新备忘录里。
+> 打开搜索 App，分别搜索北京、杭州、上海的周末天气，选一个城市安排半日游，在系统备忘录中新建一条笔记保存攻略。
 
-[![三城查询与新建备忘录，点击观看原速视频](docs/demos/weekend-4799/trip.gif)](docs/demos/weekend-4799/trip.mp4)
+![真机原速录屏，依次输入三个城市的搜索词、读取预报、新建笔记并核对正文](docs/demos/weekend-4799/search-to-notes.gif)
 
-**本次真机耗时 47.99 秒**，从收到文字指令到新建备忘录并读回正文。GIF 为加速预览，原速视频片尾另附执行报告。指令为简写，部分画面已遮挡。
-
-[观看原速录屏](docs/demos/weekend-4799/trip.mp4) · [查看新笔记](docs/demos/weekend-4799/trip-note.jpg) · [查看执行报告](docs/demos/weekend-4799/trip-report.jpg)
+从收到文字指令到读回新笔记正文共 **47.99 秒**。左侧为手机实录，右侧为累计耗时。片尾另附执行报告，指令已简写，隐私画面已遮挡。
 
 ## 首页与长任务
 
@@ -24,6 +22,8 @@
 - **外观和设置**　右上角齿轮中可选跟随系统、浅色或深色，也可配置模型、配对设备和测试语音。
 
 ## 安装到 iPhone
+
+基于 [DanielOu1208/stardive](https://github.com/DanielOu1208/stardive) 修改，保留上游提交历史、[Apache 2.0 许可证](LICENSE) 和 [NOTICE](NOTICE)。[原版说明](README.upstream.md) 供查阅上游架构和安装细节，模型配置与交互以本页为准。
 
 需要 Xcode 27、启用开发者模式的 iOS 27 设备和 Apple 开发签名。用 USB 连接并信任 Mac。安装依赖后，按[原版安装步骤](README.upstream.md)构建、安装并启动 iCTRL Runner，完成配对。
 
