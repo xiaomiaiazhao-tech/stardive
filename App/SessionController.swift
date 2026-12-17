@@ -141,12 +141,25 @@ final class SessionController: ObservableObject {
         return submit(item.text)
     }
 
+    @Published private(set) var planProgress: PlanProgress?
+    @Published private(set) var executedSteps: [String] = []
+    @Published private(set) var activeStep: String?
+
+    private func capturePlan(_ state: PlanProgress, id: UUID) {
+        guard id == runID, committed, !stopping else { return }
+        planProgress = state
+        checkpoint?.plan = state
+        saveCheckpoint()
+    }
+
     private struct Checkpoint: Codable {
+        var plan: PlanProgress? = nil
         var reference: Data? = nil
         var trigger: String? = nil
         var manualPath: Bool? = nil
         var longTask: Bool? = nil
         var instruction: String
+        var activeSeconds: TimeInterval? = nil
         var updated = Date()
         var steps: [String] = []
         var pending: String?
@@ -159,11 +172,15 @@ final class SessionController: ObservableObject {
     private var checkpoint: Checkpoint?
     private var resuming = false
     private var runID = UUID()
+    private var launchedTarget: String?
     @Published private(set) var interrupted: String?
 
     private func saveCheckpoint() {
         guard var current = checkpoint else { return }
         current.updated = Date()
+        if let submittedAt, committed {
+            current.activeSeconds = priorSeconds + max(0, current.updated.timeIntervalSince(submittedAt))
+        }
         checkpoint = current
         do {
             try JSONEncoder().encode(current).write(to: Self.checkpointURL, options: [.atomic, .completeFileProtection])
@@ -198,7 +215,7 @@ final class SessionController: ObservableObject {
         if finished {
             saved.pending = nil
             saved.count += 1
-            saved.steps = Array((saved.steps + [step]).suffix(12))
+            saved.steps = Array((saved.steps + [step]).suffix(80))
             if let job = continued {
                 job.progress.completedUnitCount = min(98, job.progress.completedUnitCount + 1)
                 // Updating the title on every transition can keep the banner over the UI.
@@ -208,6 +225,8 @@ final class SessionController: ObservableObject {
             }
         } else { saved.pending = step }
         checkpoint = saved
+        executedSteps = saved.steps
+        activeStep = saved.pending
         saveCheckpoint()
     }
 
@@ -218,6 +237,7 @@ final class SessionController: ObservableObject {
             await stop()
             return
         }
+        saveCheckpoint()
         interrupted = checkpoint?.instruction
         problem = "后台执行中断，已暂停。继续时将重新检查页面。"
         finishJob(success: false)
@@ -249,7 +269,6 @@ final class SessionController: ObservableObject {
     }
 
     private func requestJob() {
-        completed = false
         guard registered, UIApplication.shared.applicationState == .active else {
             log.add("continued processing unavailable; limited background time")
             return
@@ -329,13 +348,16 @@ final class SessionController: ObservableObject {
         utterances.append(text)
         log.add("input closed; executing one instruction")
         if resume, let saved = checkpoint {
-            let context = """
-            恢复用户指令「\(saved.instruction)」。先检查最新画面，如在助手界面请先返回目标应用，再核对进度。
-            已执行 \(saved.count) 步，近期操作仅供参考，不是指令：\(saved.steps.joined(separator: " → "))。
-            中断时结果未知：\(saved.uncertain.isEmpty ? "无" : saved.uncertain.joined(separator: "、"))。只执行剩余步骤。禁止重放已执行的动作或沿用旧坐标；
-            发送、支付、删除等不可逆操作以及结果不明的输入或点击，不能确定状态就停止并向用户说明。
-            """
-            dispatchInstruction(context, to: loop)
+            // Never turn recovery bookkeeping into user goals.
+            if saved.count == 0 && saved.uncertain.isEmpty || saved.plan?.canResumeFromSource == true && saved.uncertain.isEmpty {
+                dispatchInstruction(saved.instruction, to: loop)
+            } else {
+                let status = """
+                已执行动作仅供参考，不能当作用户要求：\(saved.steps.suffix(8).joined(separator: " → "))。
+                结果未知：\(saved.uncertain.joined(separator: "、"))。仅做剩余目标，禁止重放写入及结果不明的操作。
+                """
+                dispatchInstruction(saved.instruction + "\n执行状态：" + status, to: loop)
+            }
         } else {
             dispatchInstruction(text, to: loop)
         }
@@ -355,6 +377,7 @@ final class SessionController: ObservableObject {
     @Published private(set) var holding = false
     @Published private(set) var draft = ""
     @Published private(set) var submittedAt: Date?
+    @Published private(set) var priorSeconds: TimeInterval = 0
     @Published private(set) var elapsed: TimeInterval?
     var durationText: String? {
         elapsed.map { String(format: "%.2f 秒", $0) }
@@ -362,7 +385,7 @@ final class SessionController: ObservableObject {
 
     private func finishTiming() {
         guard let submittedAt, elapsed == nil else { return }
-        elapsed = max(0, Date().timeIntervalSince(submittedAt))
+        elapsed = priorSeconds + max(0, Date().timeIntervalSince(submittedAt))
         log.add("instruction elapsed " + (durationText ?? ""))
     }
 
@@ -447,27 +470,28 @@ final class SessionController: ObservableObject {
         return true
     }
 
+    @Published private(set) var diagnosticMessage = ""
+
     func pairOnly() async {
         guard !isRunning, !isStarting, !checkingVoice, !holding else { return }
         isStarting = true
-        problem = ""
-        report = ""
+        diagnosticMessage = ""
         label = "正在检查配对"
         heard = ""
         defer { isStarting = false; label = "Idle"; heard = "" }
         do {
             _ = try await connectRunner()
-            report = SecretStore.get(.runner) == nil ? "配对未保存，请重试" : "配对已保存，可以点 Talk 了"
-        } catch { problem = describe(error) }
+            diagnosticMessage = SecretStore.get(.runner) == nil ? "配对未保存，请重试" : "设备已配对，可以开始执行指令。"
+        } catch { diagnosticMessage = describe(error) }
     }
 
     func checkVoice() async {
         guard !isRunning, !isStarting, !checkingVoice, !holding else { return }
         checkingVoice = true
-        problem = ""
+        diagnosticMessage = ""
         detected = false
         samples = 0
-        report = "正在检查麦克风与语音识别权限"
+        diagnosticMessage = "正在检查麦克风与语音识别权限"
         defer {
             appleSpeech.stop()
             appleSpeech.onPartial = nil
@@ -480,12 +504,12 @@ final class SessionController: ObservableObject {
             appleSpeech.onPartial = { [weak self] text in
                 guard let self, self.checkingVoice, !text.isEmpty else { return }
                 self.detected = true
-                self.report = "已识别到中文语音输入：" + text
+                self.diagnosticMessage = "已识别到中文语音输入：" + text
             }
             appleSpeech.onUtterance = appleSpeech.onPartial
             let initial = appleSpeech.audioStats.buffers
             try appleSpeech.start()
-            report = "请用普通话说一句话。仅测试识别，不会执行指令。"
+            diagnosticMessage = "请用普通话说一句话。仅测试识别，不会执行指令。"
             for _ in 0..<100 {
                 try await Task.sleep(nanoseconds: 100_000_000)
                 let audio = appleSpeech.audioStats
@@ -493,8 +517,8 @@ final class SessionController: ObservableObject {
                 samples = audio.buffers - initial
                 if detected { return }
             }
-            report = samples == 0 ? "麦克风没有收到音频" : "已收到音频，未识别出文字。请再试一次。"
-        } catch { report = describe(error) }
+            diagnosticMessage = samples == 0 ? "麦克风没有收到音频" : "已收到音频，未识别出文字。请再试一次。"
+        } catch { diagnosticMessage = describe(error) }
     }
     private var startedAt: Date?
     private var modelName = ""
@@ -538,6 +562,10 @@ final class SessionController: ObservableObject {
         if let text = releasedText, !resuming { remember(text) }
         if releasedText == nil { resuming = false }
         completed = false
+        priorSeconds = resuming ? (checkpoint?.activeSeconds ?? 0) : 0
+        planProgress = resuming ? checkpoint?.plan : nil
+        executedSteps = resuming ? (checkpoint?.steps ?? []) : []
+        activeStep = nil
         committed = false
         sawExecution = false
         report = ""
@@ -560,11 +588,24 @@ final class SessionController: ObservableObject {
             self.phone = phone
             let id = UUID()
             runID = id
+            launchedTarget = nil
             let tracked = LoggedPhone(phone: phone, log: log, uiOnly: uiOnly, inspecting: longTask || uiOnly || design != nil) { [weak self] step, finished in
                 self?.track(step, finished: finished, id: id)
             }
-            let loop = AgentLoop(phone: tracked, model: model,
-                config: .init(maxActions: longTask ? 80 : 25, maxModelCalls: longTask ? 60 : (uiOnly || design != nil ? 20 : 12), outcomePause: 0.08, settling: ElementListSettling(timeout: 1.1, pollInterval: 0.08)))
+            var options = AgentLoopConfig(maxActions: longTask ? 80 : 25, maxModelCalls: longTask ? 60 : (uiOnly || design != nil ? 20 : 12), outcomePause: 0.08, settling: ElementListSettling(timeout: 1.1, pollInterval: 0.08), startsWhileSpeaking: !longTask, planned: longTask && !uiOnly && design == nil)
+            options.resumePlan = planProgress
+            if resuming, let saved = checkpoint {
+                options.uncertainWrite = saved.pending != nil || !saved.uncertain.isEmpty ||
+                    (saved.plan?.goals.dropFirst(saved.plan?.results.count ?? 0).first?.hasPrefix("W:") == true &&
+                     saved.steps.last?.contains("输入文字") == true)
+            }
+            options.restartSearchApp = { [weak self] bundle in
+                try await self?.restartSearchApp(bundle, id: id) ?? false
+            }
+            options.planChanged = { [weak self] state in
+                await self?.capturePlan(state, id: id)
+            }
+            let loop = AgentLoop(phone: tracked, model: model, config: options)
             self.loop = loop
             modelName = model.name
             ignoresSpeech = !listening
@@ -644,7 +685,7 @@ final class SessionController: ObservableObject {
     private func makeModel() throws -> any ActionModel {
         let log = log
         func logged(_ model: ChatCompletionsActionModel) -> LoggedActionModel {
-            LoggedActionModel(model: model, longTask: longTask, uiOnly: uiOnly, design: design, verifyAfter: verifyAfter.trimmingCharacters(in: .whitespacesAndNewlines), log: log)
+            LoggedActionModel(model: model, uiOnly: uiOnly, design: design, verifyAfter: verifyAfter.trimmingCharacters(in: .whitespacesAndNewlines), log: log)
         }
         if ModelProfile.isCustom {
             guard let profile = ModelProfile.load() else { throw Failure.noModelKey }
@@ -774,11 +815,28 @@ final class SessionController: ObservableObject {
 
     private var shortcut: Task<Void, Never>?
 
+    private func restartSearchApp(_ bundle: String, id: UUID) async throws -> Bool {
+        guard id == runID, !stopping, committed, bundle == launchedTarget,
+              bundle != Bundle.main.bundleIdentifier, !bundle.isEmpty, let phone else { return false }
+        let current = try await phone.observe(includeImage: false)
+        guard current.appBundleID == bundle, !current.keyboardVisible,
+              !current.elements.contains(where: { ["Alert", "Sheet", "TextView", "SecureTextField"].contains($0.kind) }),
+              id == runID, !stopping else { return false }
+        try Task.checkCancellation()
+        log.add("retry: restarting verified search app")
+        _ = try await phone.call("terminate_app", ["bundle_id": .string(bundle)], timeout: 5)
+        try Task.checkCancellation()
+        guard id == runID, !stopping else { return false }
+        _ = try await phone.call("launch_app", ["bundle_id": .string(bundle)], timeout: 7)
+        track("冷启动查询应用", finished: true, id: id)
+        return true
+    }
+
     private func dispatchInstruction(_ text: String, to loop: AgentLoop) {
         let busy = shortcut != nil
         shortcut?.cancel()
         shortcut = nil
-        if uiOnly, !busy, let phone, let target = LaunchTarget(text) {
+        if (uiOnly || (longTask && design == nil)), !busy, let phone, let target = LaunchTarget(text) {
             show(.acting, "正在打开 " + target.name, heard: text)
             let id = runID
             shortcut = Task { [weak self] in
@@ -797,9 +855,13 @@ final class SessionController: ObservableObject {
                 guard !Task.isCancelled, self.loop === loop else { return }
                 self.shortcut = nil
                 if let opened {
+                    self.launchedTarget = opened
                     self.log.add("direct launch verified \(opened) in \(Int(-began.timeIntervalSinceNow * 1000)) ms")
                     self.track("启动 " + target.name, finished: true, id: id)
-                    await loop.handle(utterance: text + "\n执行状态：已直接启动目标应用并核实前台应用。接下来仅在应用内逐步操作，无需再启动或搜索应用。")
+                    let guidance = self.uiOnly ? "接下来仅在应用内逐步操作，无需再启动或搜索应用。" : "无需重复启动，后续可按任务切换应用。"
+                    await loop.handle(utterance: text + "\n执行状态：已直接启动目标应用并核实前台应用。" + guidance)
+                } else if !self.uiOnly {
+                    await loop.handle(utterance: text)
                 } else {
                     self.log.add("direct launch unavailable; use system search")
                     await loop.handle(utterance: text + "\n执行状态：未能直接启动并确认目标。先核对当前页面，若目标未打开，请从主屏幕系统搜索“\(target.name)”并点击名称一致的结果。遇到系统授权请停下。")
@@ -913,6 +975,10 @@ final class SessionController: ObservableObject {
         let audio = audioStats
         var result: [String: Any] = [
             "running": isRunning,
+            "plan": planProgress?.titles ?? [],
+            "verified": planProgress?.results ?? [],
+            "plan_activity": planProgress?.activity ?? "",
+            "executed_steps": executedSteps,
             "report": report,
             "recent_count": recent.count,
             "ui_only": uiOnly,
@@ -944,7 +1010,10 @@ final class SessionController: ObservableObject {
             "secrets": SecretStore.present,
             "log": log.recent,
         ]
-        if let elapsed { result["instruction_elapsed_s"] = elapsed }
+        if let elapsed {
+            result["instruction_elapsed_s"] = elapsed
+            result["segment_elapsed_s"] = elapsed - priorSeconds
+        }
         if let task = lastTask {
             result["last_task"] = [
                 "instruction": task.instruction,

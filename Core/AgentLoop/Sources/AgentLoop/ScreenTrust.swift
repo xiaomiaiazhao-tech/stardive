@@ -55,6 +55,13 @@ enum ScreenTrust: Equatable {
         case .tap(let index):
             guard let element = observation.element(index) else { return .unknown }
             if element.isKey { return self }
+            // Clearing an active search field preserves typing focus, not the suggestions.
+            if observation.keyboardVisible, element.kind == "Button",
+               ["清除文本", "Clear text"].contains(element.label),
+               observation.elements.contains(where: {
+                   ($0.kind == "SearchField" || ($0.kind == "TextField" && $0.label.contains("搜索"))) &&
+                   $0.contains(x: element.centerX, y: element.centerY)
+               }) { return .focusOnly }
             return element.isTextInput ? .focusOnly : .unknown
         case .tapPoint(let x, let y):
             if observation.isOnKeypad(x: x, y: y) { return self }

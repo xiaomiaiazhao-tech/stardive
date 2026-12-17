@@ -8,6 +8,15 @@ final class TaskTests: XCTestCase {
 
     // MARK: Turns
 
+    func testBlockedTaskDoesNotReportEarlierObservationAsSuccess() async {
+        let h = Harness()
+        h.model.reply(.say(text: "First result"), .done(summary: "BLOCKED: permission needed"))
+        await h.say("compare results")
+        await h.backToListening()
+        XCTAssertEqual(h.metrics.values.map(\.outcome), [.failed("permission needed")])
+        XCTAssertEqual(h.statusLines.suffix(2), ["error 任务受阻|permission needed", "listening Listening"])
+    }
+
     func testASingleBatchRunsInOrderFromOneLook() async {
         let h = Harness(screen: Screens.calculator)
         h.model.reply(.tap(element: 2), .tap(element: 5), .tap(element: 3), Screens.equalsKey, .done(summary: "Multiplied"))

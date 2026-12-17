@@ -1,8 +1,27 @@
 import AppIntents
 import SwiftUI
 
+enum AppAppearance: String, CaseIterable {
+    case system, light, dark
+    var scheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+    var title: String {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色"
+        case .dark: "深色"
+        }
+    }
+}
+
 @main
 struct StardiveApp: App {
+    @AppStorage("appAppearance") private var appearance = AppAppearance.system
     @StateObject private var session = SessionController.shared
 
     init() {
@@ -15,7 +34,7 @@ struct StardiveApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(session)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(appearance.scheme)
         }
     }
 }

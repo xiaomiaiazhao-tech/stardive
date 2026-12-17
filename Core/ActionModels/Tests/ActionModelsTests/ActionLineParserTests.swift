@@ -3,6 +3,22 @@ import StardiveProtocol
 @testable import ActionModels
 
 final class ActionLineParserTests: XCTestCase {
+    func testReviewIsTextOnlyEvenWithActionLines() throws {
+        var reply = ChatCompletionsReply()
+        reply.readOnly = true
+        let chunk = #"{"choices":[{"delta":{"content":"PASS|fact\ntap 3\n"}}]}"#
+        XCTAssertEqual(try reply.receive(chunk, at: .zero), [])
+        _ = try reply.receive("[DONE]", at: .zero)
+        XCTAssertEqual(try reply.finish(at: .zero).actions, [.say(text: "PASS|fact\ntap 3")])
+    }
+
+    func testTaggedTapNumber() {
+        var parser = ActionLineParser()
+        XCTAssertEqual(parser.feed("tap <n>3</n>\n"), [.tap(element: 3)])
+        XCTAssertEqual(parser.feed("tap <n>0</n>\n"), [])
+        XCTAssertEqual(parser.feed("tap <n>3x</n>\n"), [])
+    }
+
     /// A realistic reply with the quirks models produce: a fence, numbering, blank lines,
     /// typographic and escaped quotes, CRLF, and a final line with no newline.
     private let reply = """

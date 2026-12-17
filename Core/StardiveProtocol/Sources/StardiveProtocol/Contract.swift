@@ -19,6 +19,8 @@ public struct ScreenElement: Sendable, Equatable, Codable {
     public var label: String
     /// The accessibility identifier; empty when the element has none.
     public var identifier: String
+    /// Document value for local read-back, separate from accessibility labels.
+    public var editorValue: String? = nil
     /// Frame in points, origin at the top left of the screen.
     public var x: Double
     public var y: Double
@@ -168,6 +170,7 @@ public struct CompletedStep: Sendable, Equatable {
 
 public struct ModelRequest: Sendable {
     public var uiOnly = false
+    public var readOnlyReview = false
     /// Optional design reference. Never a source of tap targets.
     public var referenceJPEG: Data? = nil
     /// What the user asked for, with any later corrections appended on new lines.

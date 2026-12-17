@@ -3,6 +3,19 @@ import StardiveProtocol
 @testable import AgentLoop
 
 final class ScreenTrustTests: XCTestCase {
+    func testClearOnlyKeepsFocusInsideActiveSearch() {
+        let fields = [
+            ScreenElement(index: 1, kind: "SearchField", label: "Search", x: 5, y: 10, width: 300, height: 45),
+            ScreenElement(index: 2, kind: "Button", label: "清除文本", x: 255, y: 15, width: 30, height: 30),
+            ScreenElement(index: 3, kind: "Button", label: "清除文本", x: 255, y: 85, width: 30, height: 30),
+        ]
+        let active = Screens.screen(app: "app", keyboardVisible: true, fields)
+        let idle = Screens.screen(app: "app", keyboardVisible: false, fields)
+        XCTAssertEqual(ScreenTrust.asObserved.after(.tap(element: 2), decidedFrom: active), .focusOnly)
+        XCTAssertEqual(ScreenTrust.asObserved.after(.tap(element: 2), decidedFrom: idle), .unknown)
+        XCTAssertEqual(ScreenTrust.asObserved.after(.tap(element: 3), decidedFrom: active), .unknown)
+    }
+
     func testAnObservedScreenPermitsEverything() {
         for action in [Action.tap(element: 1), .tapPoint(x: 1, y: 1), .type(text: "a"), .enter, .swipe(.up), .home, .open(app: "Maps"), .wait(seconds: 1)] {
             XCTAssertTrue(ScreenTrust.asObserved.permits(action), "\(action)")

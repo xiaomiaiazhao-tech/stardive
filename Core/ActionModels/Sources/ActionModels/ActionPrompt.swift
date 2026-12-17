@@ -46,7 +46,7 @@ public enum ActionPrompt {
         - The dark pill at the top centre of the screenshot is this assistant's own status. Ignore it.
         - type needs a focused field: tap the field first unless the keyboard is up.
         - Right before an action that sends, posts, pays, buys or deletes, emit confirm "<what it will do>".
-        - If permission, consent or terms require a decision, stop and explain the choice with say. Never accept or dismiss it for the user.
+        - Judge popups from the visible choices. Close optional promotions or tutorials, defer updates, and decline unrelated one-time paste requests when manual input suffices. After dismissal observe again. Never grant access, accept terms, change persistent settings or dismiss ambiguous prompts. If blocked, say why and end with done "BLOCKED: reason".
         - Answer questions with say, from what is on the screen.
         - An instruction marked unfinished is cut off mid-sentence: the user is still speaking, \
         and you will be asked again as they say more. Emit only the steps that are already \

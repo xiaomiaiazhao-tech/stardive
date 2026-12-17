@@ -45,6 +45,9 @@ enum ElementList {
             listed.append(ScreenElement(index: listed.count + 1, kind: node.kind, label: label,
                                         identifier: node.identifier, x: visible.x, y: visible.y,
                                         width: visible.width, height: visible.height))
+            if node.kind == "TextView" {
+                listed[listed.count - 1].editorValue = node.value
+            }
             entry.listedLabel = rawLabel
         }
         return addingUnlistedKeys(to: listed)

@@ -10,6 +10,8 @@ import StardiveProtocol
 /// only make the caller ask again.
 struct ChatCompletionsReply {
     private let decoder = JSONDecoder()
+    var readOnly = false
+    private var reviewText = ""
     private var parser = ActionLineParser()
     private var receivedPayload = false
     private var firstToken: Duration?
@@ -54,7 +56,7 @@ struct ChatCompletionsReply {
             if firstToken == nil, !content.isEmpty || !reasoning.isEmpty { firstToken = elapsed }
             if content.count > 200 - answerStart.count { truncated = true }
             if answerStart.count < 200 { answerStart += content.prefix(200 - answerStart.count) }
-            actions += parser.feed(content)
+            if readOnly { reviewText += content } else { actions += parser.feed(content) }
         }
         if firstAction == nil, !actions.isEmpty { firstAction = elapsed }
         return actions
@@ -79,7 +81,15 @@ struct ChatCompletionsReply {
             guard isComplete || finishReason != nil else {
                 throw ActionModelError.badReply("the stream ended before the reply was complete")
             }
-            actions = parser.finish()
+            if readOnly {
+                let body = reviewText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !body.isEmpty, !body.contains("DSML") else {
+                    throw ActionModelError.badReply("invalid read-only response")
+                }
+                actions = [.say(text: body)]
+            } else {
+                actions = parser.finish()
+            }
             // Only accept a complete, standalone, parameter-free navigation call.
             if firstAction == nil, actions.isEmpty, !truncated, finishReason == nil || finishReason == "stop" {
                 let lines = answerStart.split(whereSeparator: { $0.isNewline })

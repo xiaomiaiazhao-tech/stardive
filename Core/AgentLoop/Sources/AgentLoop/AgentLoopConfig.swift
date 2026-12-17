@@ -4,6 +4,12 @@ import Foundation
 public struct AgentLoopConfig: Sendable {
     /// Phone actions one task may perform before it is stopped with an error.
     public var maxActions: Int
+    /// Require an explicit plan and evidence before completing a long task.
+    public var planned: Bool
+    public var restartSearchApp: (@Sendable (String) async throws -> Bool)? = nil
+    public var uncertainWrite = false
+    public var resumePlan: PlanProgress? = nil
+    public var planChanged: (@Sendable (PlanProgress) async -> Void)? = nil
     /// Model calls one task may make before it is stopped with an error. A task always makes
     /// its first call.
     public var maxModelCalls: Int
@@ -47,8 +53,10 @@ public struct AgentLoopConfig: Sendable {
         maxEarlyModelCalls: Int = 8,
         earlyLookLifetime: TimeInterval = 2,
         maxTapsTogether: Int = 8,
-        tapGatherPause: TimeInterval = 0.04
+        tapGatherPause: TimeInterval = 0.04,
+        planned: Bool = false
     ) {
+        self.planned = planned
         self.maxActions = maxActions
         self.maxModelCalls = maxModelCalls
         self.confirmationSeconds = confirmationSeconds

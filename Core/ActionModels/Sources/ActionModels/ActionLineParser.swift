@@ -37,6 +37,13 @@ public struct ActionLineParser: Sendable {
     /// A line that reads as one action carrying text is kept whole. Any other single action is
     /// still tried as a split, since `ActionLine.parse` takes ", tap 40" after "tap 37" for a note.
     private static func actions(onLine line: Substring) -> [Action] {
+        // Some completions echo the numeric placeholder as a tag. Match a whole line only.
+        if line.hasPrefix("tap <n>"), line.hasSuffix("</n>"), line.count > 11 {
+            let digits = line.dropFirst(7).dropLast(4)
+            if digits.allSatisfy({ $0.isASCII && $0.isNumber }), let index = Int(digits), index > 0 {
+                return [.tap(element: index)]
+            }
+        }
         let whole = ActionLine.parse(String(line))
         if let whole, carriesText(whole) { return [whole] }
         let pieces = split(line)

@@ -6,18 +6,20 @@ enum TaskFailure: Error, Equatable {
     case model(String)
     case phone(String)
     case limit(String)
+    case blocked(String)
 
     var label: String {
         switch self {
         case .model: "Model Error"
         case .phone: "Phone Error"
         case .limit: "Step Limit"
+        case .blocked: "任务受阻"
         }
     }
 
     var detail: String {
         switch self {
-        case .model(let text), .phone(let text), .limit(let text): text
+        case .model(let text), .phone(let text), .limit(let text), .blocked(let text): text
         }
     }
 
