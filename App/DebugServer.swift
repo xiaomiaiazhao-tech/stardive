@@ -130,6 +130,10 @@ final class DebugServer {
             guard let last = session.recent.first, request.body == Data(last.text.utf8),
                   session.interrupted == nil, session.design == nil else { return ["accepted":false] }
             return ["accepted":session.resend(last)]
+        case ("POST", "/long-task"):
+            guard !session.isRunning, !session.isStarting else { return ["accepted":false] }
+            session.longTask = request.body == Data("1".utf8)
+            return ["accepted":true]
         case ("POST", "/ui-only"):
             guard !session.isRunning, !session.isStarting else { return ["accepted":false] }
             session.uiOnly = request.body == Data("1".utf8)

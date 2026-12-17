@@ -55,6 +55,7 @@ final class SessionController: ObservableObject {
     private var completed = false
 
     @Published private(set) var design: Data?
+    @Published var longTask = false
     @Published var uiOnly = false
     @Published var verifyAfter = ""
     @discardableResult
@@ -83,14 +84,15 @@ final class SessionController: ObservableObject {
         let uiOnly: Bool
         let trigger: String
         let image: Data?
+        var longTask: Bool? = nil
     }
     @Published private(set) var recent: [RecentCommand] = []
     private static var recentURL: URL { URL.cachesDirectory.appendingPathComponent("recent-commands.json") }
 
     private func remember(_ text: String) {
         let trigger = uiOnly || design != nil ? verifyAfter : ""
-        recent.removeAll { $0.text == text && $0.trigger == trigger && $0.uiOnly == uiOnly && $0.image == design }
-        recent.insert(RecentCommand(text: text, uiOnly: uiOnly, trigger: trigger, image: design), at: 0)
+        recent.removeAll { $0.text == text && $0.trigger == trigger && $0.uiOnly == uiOnly && ($0.longTask ?? false) == longTask && $0.image == design }
+        recent.insert(RecentCommand(text: text, uiOnly: uiOnly, trigger: trigger, image: design, longTask: longTask), at: 0)
         recent = Array(recent.prefix(10))
         persistRecent()
     }
@@ -103,7 +105,7 @@ final class SessionController: ObservableObject {
         let original = recent[index]
         let updated = RecentCommand(id: original.id, text: clean, uiOnly: original.uiOnly,
                                     trigger: trigger.trimmingCharacters(in: .whitespacesAndNewlines),
-                                    image: original.image)
+                                    image: original.image, longTask: original.longTask)
         var revised = recent
         revised[index] = updated
         try writeRecent(revised)
@@ -131,6 +133,7 @@ final class SessionController: ObservableObject {
         guard recent.contains(where: { $0.id == item.id }), !isRunning, !isStarting,
               !checkingVoice, !holding, !stopping else { return false }
         uiOnly = item.uiOnly
+        longTask = item.longTask ?? false
         design = item.image
         verifyAfter = item.trigger
         resuming = false
@@ -142,6 +145,7 @@ final class SessionController: ObservableObject {
         var reference: Data? = nil
         var trigger: String? = nil
         var manualPath: Bool? = nil
+        var longTask: Bool? = nil
         var instruction: String
         var updated = Date()
         var steps: [String] = []
@@ -182,6 +186,7 @@ final class SessionController: ObservableObject {
         }
         guard submit(saved.instruction) else { return }
         uiOnly = saved.manualPath ?? false
+        longTask = saved.longTask ?? false
         design = saved.reference
         verifyAfter = saved.trigger ?? ""
         resuming = true
@@ -197,7 +202,7 @@ final class SessionController: ObservableObject {
             if let job = continued {
                 job.progress.completedUnitCount = min(98, job.progress.completedUnitCount + 1)
                 // Updating the title on every transition can keep the banner over the UI.
-                if !uiOnly && design == nil {
+                if !longTask && !uiOnly && design == nil {
                     job.updateTitle("Stardive", subtitle: "已执行 \(saved.count) 步，正在核对页面")
                 }
             }
@@ -294,7 +299,7 @@ final class SessionController: ObservableObject {
         if !resume {
             if !rememberedAtStart { remember(text) }
             discardCheckpoint()
-            checkpoint = Checkpoint(reference: design, trigger: verifyAfter, manualPath: uiOnly, instruction: text)
+            checkpoint = Checkpoint(reference: design, trigger: verifyAfter, manualPath: uiOnly, longTask: longTask, instruction: text)
         }
         interrupted = nil
         saveCheckpoint()
@@ -544,7 +549,7 @@ final class SessionController: ObservableObject {
         phase = .thinking
         label = "Starting"
         heard = ""
-        if design == nil && !uiOnly { await island.start(.init(phase: .thinking, label: "Starting", heard: "")) }
+        if !longTask && design == nil && !uiOnly { await island.start(.init(phase: .thinking, label: "Starting", heard: "")) }
 
         do {
             if listening {
@@ -555,11 +560,11 @@ final class SessionController: ObservableObject {
             self.phone = phone
             let id = UUID()
             runID = id
-            let tracked = LoggedPhone(phone: phone, log: log, uiOnly: uiOnly, inspecting: uiOnly || design != nil) { [weak self] step, finished in
+            let tracked = LoggedPhone(phone: phone, log: log, uiOnly: uiOnly, inspecting: longTask || uiOnly || design != nil) { [weak self] step, finished in
                 self?.track(step, finished: finished, id: id)
             }
             let loop = AgentLoop(phone: tracked, model: model,
-                config: .init(maxModelCalls: uiOnly || design != nil ? 20 : 12, outcomePause: 0.08, settling: ElementListSettling(timeout: 1.1, pollInterval: 0.08)))
+                config: .init(maxActions: longTask ? 80 : 25, maxModelCalls: longTask ? 60 : (uiOnly || design != nil ? 20 : 12), outcomePause: 0.08, settling: ElementListSettling(timeout: 1.1, pollInterval: 0.08)))
             self.loop = loop
             modelName = model.name
             ignoresSpeech = !listening
@@ -639,7 +644,7 @@ final class SessionController: ObservableObject {
     private func makeModel() throws -> any ActionModel {
         let log = log
         func logged(_ model: ChatCompletionsActionModel) -> LoggedActionModel {
-            LoggedActionModel(model: model, uiOnly: uiOnly, design: design, verifyAfter: verifyAfter.trimmingCharacters(in: .whitespacesAndNewlines), log: log)
+            LoggedActionModel(model: model, longTask: longTask, uiOnly: uiOnly, design: design, verifyAfter: verifyAfter.trimmingCharacters(in: .whitespacesAndNewlines), log: log)
         }
         if ModelProfile.isCustom {
             guard let profile = ModelProfile.load() else { throw Failure.noModelKey }
@@ -879,7 +884,7 @@ final class SessionController: ObservableObject {
                 let remaining = 100 - job.progress.completedUnitCount
                 job.progress.completedUnitCount = phase == .done ? 99 : min(98, job.progress.completedUnitCount + max(1, remaining / 8))
             }
-            if !uiOnly && design == nil {
+            if !longTask && !uiOnly && design == nil {
                 job.updateTitle("Stardive", subtitle: phase == .acting ? "正在操作" : phase == .confirming ? "等待确认" : phase == .done ? "正在结束" : "正在处理")
             }
         }

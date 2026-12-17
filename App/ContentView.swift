@@ -196,6 +196,8 @@ struct ContentView: View {
             }
 
             if !session.isRunning && !session.isStarting && !session.holding && !session.checkingVoice {
+                Toggle("长任务 · 最多 60 次模型调用", isOn: $session.longTask)
+                    .font(.footnote).padding(.horizontal, 24)
                 Toggle("直启 App · 应用内逐步操作", isOn: $session.uiOnly)
                     .font(.footnote).padding(.horizontal, 24)
                 HStack {
