@@ -3,6 +3,31 @@ import StardiveProtocol
 @testable import ActionModels
 
 final class ChatCompletionsActionModelTests: XCTestCase {
+    func testStandaloneSwipeEnvelope() throws {
+        func decode(_ output: String) throws -> [Action] {
+            var reply = ChatCompletionsReply()
+            for piece in [output.prefix(26), output.dropFirst(26)] {
+                let data = try JSONSerialization.data(withJSONObject: ["choices": [["delta": ["content": String(piece)]]]])
+                _ = try reply.receive(String(decoding: data, as: UTF8.self), at: .zero)
+            }
+            _ = try reply.receive("[DONE]", at: .zero)
+            return try reply.finish(at: .zero).actions
+        }
+        let text = "<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"swipe up\">\n\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>"
+        XCTAssertEqual(try decode(text), [.swipe(.up)])
+        XCTAssertThrowsError(try decode(String(text.dropLast())))
+        XCTAssertThrowsError(try decode(text + text))
+        XCTAssertThrowsError(try decode(text.replacingOccurrences(of: "swipe up", with: "tap 1")))
+    }
+
+    func testConsecutiveWaitGuidance() {
+        let wait = CompletedStep(action: .wait(seconds: 2))
+        let request = ModelRequest(instruction: "滑动四个视频", observation: screen, history: [wait, wait])
+        XCTAssertTrue(ActionPrompt.userText(for: request).contains("Two consecutive waits"))
+        let next = ModelRequest(instruction: "滑动四个视频", observation: screen, history: [wait, CompletedStep(action: .swipe(.up))])
+        XCTAssertFalse(ActionPrompt.userText(for: next).contains("Two consecutive waits"))
+    }
+
     private let key = "sk-test-0123456789abcdef"
 
     private func model(coordinates: ModelCoordinates = .points, sendsScreenshot: Bool = true, extraBody: [String: JSONValue] = [:]) -> ChatCompletionsActionModel {
@@ -34,6 +59,49 @@ final class ChatCompletionsActionModelTests: XCTestCase {
 
     private func body(of request: URLRequest) throws -> [String: Any] {
         try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+    }
+
+    func testVerificationRequiresSuccessfulTargetTap() {
+        let tap = CompletedStep(action: .tap(element: 2), target: "新建 收藏夹")
+        XCTAssertTrue(VerificationPath.reached("新建收藏夹", in: [tap]))
+        XCTAssertFalse(VerificationPath.reached("新建收藏夹", in: [
+            CompletedStep(action: .tap(element: 3), target: "取消新建收藏夹"),
+            CompletedStep(action: .tap(element: 2), target: "新建收藏夹", outcome: "failed"),
+            CompletedStep(action: .say(text: "完成"), target: "新建收藏夹")
+        ]))
+        var form = screen
+        form.elements = [
+            ScreenElement(index: 1, kind: "Button", label: "取消", x: 0, y: 55, width: 60, height: 44),
+            ScreenElement(index: 3, kind: "StaticText", label: "新建收藏夹", x: 120, y: 55, width: 150, height: 44)
+        ]
+        let restored = ModelRequest(instruction: "verify", observation: form, history: [CompletedStep(action: .tap(element: 7), target: "App")])
+        XCTAssertTrue(VerificationPath.guidance(for: "新建收藏夹", request: restored).contains("tap 1 取消旧页"))
+        let pair = [CompletedStep(action: .tap(element: 1)), CompletedStep(action: .tap(element: 3), target: "取消")]
+        let input = ModelRequest(instruction: "verify", observation: screen, history: pair + pair)
+        XCTAssertTrue(VerificationPath.guidance(for: "新建收藏夹", request: input).contains("重复"))
+    }
+
+    func testUIOnlyPromptOmitsDirectLaunch() throws {
+        var input = ModelRequest(instruction: "check the screen", observation: screen)
+        input.uiOnly = true
+        let json = try body(of: model().makeURLRequest(for: input))
+        let messages = try XCTUnwrap(json["messages"] as? [[String:Any]])
+        let system = try XCTUnwrap(messages.first?["content"] as? String)
+        XCTAssertTrue(system.contains("UI-only test mode"))
+        XCTAssertFalse(system.contains("open an app directly"))
+    }
+
+    func testDesignComparisonKeepsImagesDistinctAndRejectsMissingEvidence() throws {
+        var input = ModelRequest(instruction: "compare", observation: screen)
+        input.referenceJPEG = Data([1,2,3])
+        let json = try body(of: model().makeURLRequest(for: input))
+        let messages = try XCTUnwrap(json["messages"] as? [[String:Any]])
+        let parts = try XCTUnwrap(messages.last?["content"] as? [[String:Any]])
+        let urls = parts.compactMap { ($0["image_url"] as? [String:String])?["url"] }
+        XCTAssertEqual(urls, ["data:image/jpeg;base64,AQID", "data:image/jpeg;base64," + screen.jpeg!.base64EncodedString()])
+        XCTAssertThrowsError(try model(sendsScreenshot: false).makeURLRequest(for: input))
+        input.observation.jpeg = nil
+        XCTAssertThrowsError(try model().makeURLRequest(for: input))
     }
 
     // MARK: - Request

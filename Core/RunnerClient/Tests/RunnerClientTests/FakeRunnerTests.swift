@@ -89,6 +89,63 @@ final class FakeRunnerTests: XCTestCase {
                                       .init("launch_app", ["bundle_id": "com.apple.calculator"])])
     }
 
+    func testDirectLaunchRequiresExactEditionAndForeground() async throws {
+        let target = try XCTUnwrap(LaunchTarget("打开示例APP daily，设置"))
+        XCTAssertEqual(target.name, "示例 daily")
+        XCTAssertNil(target.exactID([["name":"示例","bundle_id":"com.example.release"]]))
+        XCTAssertNil(LaunchTarget("不要打开示例"))
+        let runner = try await FakeRunner { call in
+            switch call.method {
+            case "list_apps": .result(["apps":.array([["name":"示例Daily","bundle_id":"com.example.daily"]])])
+            case "page_source": .result(["bundle_id":"com.example.daily"])
+            default: .result([:])
+            }
+        }
+        defer { runner.stop() }
+        let id = try await runner.client().openInstalled(target)
+        XCTAssertEqual(id, "com.example.daily")
+        XCTAssertEqual(runner.calls.map(\.method), ["list_apps","launch_app","page_source"])
+    }
+
+    func testRefusedLaunchFallsBackWithoutRetrying() async throws {
+        let runner = try await FakeRunner { call in
+            switch call.method {
+            case "list_apps": .result(["apps":.array([["name":"Notes","bundle_id":"com.example.notes"]])])
+            case "launch_app": .rpcError(code:-32000, message:"Could not open")
+            default: .result(["locked":false])
+            }
+        }
+        defer { runner.stop() }
+        let id = try await runner.client().openInstalled(XCTUnwrap(LaunchTarget("打开Notes")))
+        XCTAssertNil(id)
+        XCTAssertEqual(runner.calls.map(\.method), ["list_apps","launch_app","is_locked"])
+    }
+
+    func testTimedOutLaunchChecksForegroundOnceWithoutRelaunch() async throws {
+        let runner = try await FakeRunner { call in
+            switch call.method {
+            case "list_apps": .result(["apps":.array([["name":"Notes","bundle_id":"com.example.notes"]])])
+            case "launch_app": .silence
+            default: .result(["bundle_id":"com.example.notes"])
+            }
+        }
+        defer { runner.stop() }
+        let id = try await runner.client().openInstalled(XCTUnwrap(LaunchTarget("打开Notes")), launchTimeout: 0.3)
+        XCTAssertEqual(id, "com.example.notes")
+        XCTAssertEqual(runner.calls.map(\.method), ["list_apps","launch_app","page_source"])
+    }
+
+    func testWrongForegroundFallsBackToSearch() async throws {
+        let runner = try await FakeRunner { call in
+            if call.method == "list_apps" { return .result(["apps":.array([["name":"Notes","bundle_id":"com.example.notes"]])]) }
+            return .result(["bundle_id":"com.example.other"])
+        }
+        defer { runner.stop() }
+        let id = try await runner.client().openInstalled(XCTUnwrap(LaunchTarget("打开Notes")))
+        XCTAssertNil(id)
+        XCTAssertEqual(runner.calls.filter { $0.method == "launch_app" }.count, 1)
+    }
+
     func testOpenLaunchesTheFirstResultWhenNoneMatchesExactly() async throws {
         let runner = try await FakeRunner { call in
             guard call.method == "resolve_app" else { return .result([:]) }
@@ -140,6 +197,31 @@ final class FakeRunnerTests: XCTestCase {
             default: .rpcError(code: -32601, message: "Method not found")
             }
         }
+    }
+
+    func testReadRecoveryNeedsFreshCompletion() {
+        let timeout = "⏱ TIMEOUT page_source (>15s)"
+        let ok = "⏱ ✓ page_source 15100ms"
+        XCTAssertTrue(RunnerClient.readCompleted([timeout, ok]))
+        XCTAssertFalse(RunnerClient.readCompleted([ok, timeout]))
+        XCTAssertFalse(RunnerClient.readCompleted([timeout, ok, timeout]))
+        XCTAssertFalse(RunnerClient.readCompleted([timeout, "→ page_source", ok]))
+        XCTAssertFalse(RunnerClient.readCompleted([timeout, "⏱ ✗ page_source 15200ms"]))
+    }
+
+    func testReadRecoveryIsBounded() async throws {
+        let message = "page_source exceeded 15s and may still be running"
+        let runner = try await FakeRunner { call in
+            if call.method == "logs" {
+                return .result(["lines": .array(["⏱ TIMEOUT page_source (>15s)", "⏱ ✓ page_source 15120ms"])])
+            }
+            return .rpcError(code: -32000, message: message)
+        }
+        defer { runner.stop() }
+        await assertThrows(RunnerError.rpc(code: -32000, message: message)) {
+            _ = try await runner.client().observe(includeImage: false)
+        }
+        XCTAssertEqual(runner.calls.map(\.method), ["page_source", "logs", "page_source"])
     }
 
     // MARK: - observe

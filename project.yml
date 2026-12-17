@@ -41,13 +41,16 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: Stardive
+        StardiveMacPublicKey: "$(STARDIVE_MAC_PUBLIC_KEY)"
+        StardiveTextOnlyModel: "$(STARDIVE_TEXT_ONLY_MODEL)"
         UILaunchScreen: {}
         NSMicrophoneUsageDescription: Stardive listens for your spoken instructions while a session is running.
         NSSpeechRecognitionUsageDescription: Stardive turns your speech into instructions on this iPhone.
         NSSupportsLiveActivities: true
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
-        UIBackgroundModes: [audio]
+        UIBackgroundModes: [audio, processing]
+        BGTaskSchedulerPermittedIdentifiers: ["$(PRODUCT_BUNDLE_IDENTIFIER).instruction.*"]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
     settings:
       base:

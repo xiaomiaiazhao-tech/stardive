@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).instruction.*</string>
+	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -31,9 +35,14 @@
 	<string>Stardive turns your speech into instructions on this iPhone.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
+	<key>StardiveMacPublicKey</key>
+	<string>$(STARDIVE_MAC_PUBLIC_KEY)</string>
+	<key>StardiveTextOnlyModel</key>
+	<string>$(STARDIVE_TEXT_ONLY_MODEL)</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<string>processing</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>

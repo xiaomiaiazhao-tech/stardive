@@ -4,3 +4,8 @@
 // after `make ipa` in vendor/iCTRL it is in vendor/iCTRL/Config/Local.xcconfig.
 DEVELOPMENT_TEAM = ABCDE12345
 STARDIVE_BUNDLE_PREFIX = com.yourname
+
+// Optional public key from swift MacConfig/Pair.swift for the Mac companion.
+// STARDIVE_MAC_PUBLIC_KEY =
+// Optional exact model ID for a text-only endpoint.
+// STARDIVE_TEXT_ONLY_MODEL =

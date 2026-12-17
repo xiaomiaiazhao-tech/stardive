@@ -1,116 +1,87 @@
-# Stardive
+# Stardive · iPhone 任务执行与界面验证
 
-<p align="center">
-  <strong>Tell your iPhone what to do, and watch it happen.</strong>
-</p>
+基于 [DanielOu1208/stardive](https://github.com/DanielOu1208/stardive) 修改，保留上游提交历史、[Apache 2.0 许可证](LICENSE) 和 [NOTICE](NOTICE)。[原版说明](README.upstream.md) 供查阅上游架构和安装细节，模型配置与交互以本页为准。
 
-<p align="center">
-  <a href="#getting-started">Getting started</a> ·
-  <a href="#how-it-works">How it works</a> ·
-  <a href="#privacy-and-safety">Privacy and safety</a>
-</p>
+已安装的用户直接从[连接和模型配置](#连接和模型配置)开始。首次使用请先安装 iCTRL Runner 和 Stardive。
 
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue?style=flat" alt="Apache 2.0 license"></a>
-  <a href="#getting-started"><img src="https://img.shields.io/badge/iOS-27%2B-555?style=flat" alt="iOS 27 or newer"></a>
-  <a href="#getting-started"><img src="https://img.shields.io/badge/status-experimental-555?style=flat" alt="Experimental"></a>
-</p>
+## 安装到 iPhone
 
----
+需要 Xcode 27、启用开发者模式的 iOS 27 设备和 Apple 开发签名。用 USB 连接并信任 Mac。安装依赖后，按[原版安装步骤](README.upstream.md)构建、安装并启动 iCTRL Runner，完成配对。
 
-Stardive is a voice agent that operates an iPhone in real time, running on the phone itself. Say "open the calculator and multiply twelve by twelve" and it taps, types and swipes through your apps while the Dynamic Island shows what it's doing. Think OpenAI's Skydive, for iPhone.
+```sh
+brew install xcodegen libusbmuxd
+xcrun devicectl list devices
+cp -n Config/Local.xcconfig.example Config/Local.xcconfig
+```
 
-## Features
+在 Config/Local.xcconfig 填写 DEVELOPMENT_TEAM 和 STARDIVE_BUNDLE_PREFIX，然后执行以下命令。将设备标识替换为实际值。
 
-- **Starts before you finish.** A turn begins two words into your sentence. Safe steps, like opening an app, run at once; typing and anything risky wait for the whole sentence.
-- **Fast.** The first action arrives 0.3 to 0.5 s after the model is asked. "Open the calculator and multiply 12 times 12" from the Home Screen is done 1.8 s after the sentence ends (iPhone 15 Pro Max).
-- **Acts as the answer streams.** The model replies in plain action lines that run as they arrive, and consecutive taps reach the phone in one request.
-- **Interruptible.** Speak to change course. "Stop", "home" and "scroll down" never wait for a model.
-- **A countdown before anything risky.** Sending, posting, paying and deleting wait three seconds, with Cancel in the island.
-- **Dynamic Island.** What it heard, what it's doing, and a Stop button.
-- **No account.** Your own Soniox and OpenRouter keys, kept in the Keychain.
+```sh
+STARDIVE_DEVICE="<设备标识>" tools/run_on_phone.sh
+```
 
-## Getting started
+## 连接和模型配置
 
-Stardive is built from source and installed with your own developer signing. You need:
+### 1. 在手机上配对 iCTRL
 
-- **A Mac with Xcode 27,** signed in with your Apple ID under Xcode → Settings → Accounts.
-- **An iPhone on iOS 27** with Developer Mode on (Settings → Privacy & Security → Developer Mode), connected by cable, unlocked and trusting the Mac. Open Xcode → Window → Devices and Simulators once so Xcode prepares it for development.
-- **[XcodeGen](https://github.com/yonaskolb/XcodeGen) and `iproxy`:** `brew install xcodegen libusbmuxd`. The scripts use the Python 3 that comes with Xcode, with no extra packages.
-- **API keys** for [OpenRouter](https://openrouter.ai/settings/keys) and [Soniox](https://console.soniox.com/). Their charges apply.
+1. 解锁手机，确认 iCTRL Runner 已启动并允许发送通知。打开 Stardive 首页，收起键盘，点 **配对 iCTRL**。
+2. 在 60 秒内长按对应编号的配对通知，选择 **允许**。没有横幅时下拉通知中心，只批准自己刚发起的请求。
+3. 看到「配对已保存」后配置模型。手机重启后需重新启动 Runner，启动命令见[原版安装说明](README.upstream.md)。
 
-Then:
+### 2. 选择模型服务
 
-1. **Get the code.**
+在 Stardive 首页点 **模型设置 · 待配置** 或 **模型设置 · 已保存**。如果按钮不可用，先结束任务、录音或语音测试。
 
-   ```sh
-   git clone https://github.com/DanielOu1208/stardive.git
-   cd stardive
-   ```
+**自定义接口** 适用于兼容 OpenAI Chat Completions 的 HTTPS 服务。以下地址是格式示例，请换成自己的服务地址。
 
-2. **Install and start the runner,** the on-phone service that performs the touches. Use your phone's identifier from `xcrun devicectl list devices` as `<id>`, and a bundle prefix of your own in place of `com.yourname`. The build finds your signing team in the keychain and downloads about 215 MB the first time.
+| 字段 | 填写方法 |
+| --- | --- |
+| API 地址 | 填 `https://api.example.com/v1` 或完整的 `https://api.example.com/v1/chat/completions`。对照下方「请求地址」确认路径。只填域名时默认补上 `/v1/chat/completions`。 |
+| 模型 ID | 填服务端提供的完整 ID，例如 `DeepSeek-V4.1-Flash-1214`，以实际开通的模型为准。选择支持流式输出的模型，截图和设计图验收还需要图像输入能力。 |
+| API Key · Bearer | 只粘贴密钥，不加 `Bearer ` 前缀。首次配置或更换地址时必填。同一地址只换模型可留空沿用原密钥。 |
+| 快速模式 | 支持的 Flash 型号会显示此开关。开启后下次发起任务时会请求关闭深度思考。若服务不接受 `thinking` 参数，关闭后重试。 |
 
-   ```sh
-   cd vendor/iCTRL
-   ICTRL_BUNDLE_PREFIX=com.yourname.stardive make ipa
-   xcrun devicectl device install app --device <id> iCTRLUITests-Runner.ipa
-   xcrun devicectl device process launch --device <id> com.yourname.stardive.ictrl.uitests.xctrunner
-   cd ../..
-   ```
+点 **保存并使用**。自定义接口失败时不会自动切换服务。内网地址需要手机直接可达，不能附带账号、密码、查询参数或片段。客户端不跟随重定向。
 
-   On the phone, allow its notifications, and Local Network if asked. If iOS says the developer is untrusted, trust it under Settings → General → VPN & Device Management and launch again.
+**OpenRouter** 用户可选择该选项，填写以 `sk-or-` 开头的密钥，点 **保存并使用**。此模式使用应用预设模型。**切换并保存会删除手机上已有的自定义接口配置**，请先确认自己能重新取得原密钥。
 
-3. **Connect your Mac to the runner.** Forward the two ports, then pair: long-press the "Authorization Request" notification on the phone and choose Allow.
+仅支持文本的模型可在构建前把完整 ID 填入 `Config/Local.xcconfig` 的 `STARDIVE_TEXT_ONLY_MODEL`，重新安装后按 ID 匹配。此模式依靠页面文字和控件信息，无法据此确认视觉效果。
 
-   ```sh
-   iproxy 8200:8200 -u <id> &
-   iproxy 8201:8201 -u <id> &
-   python3 vendor/iCTRL/Scripts/ictrl_rpc.py --host 127.0.0.1:8200 pair --name my-mac
-   ```
+### 3. 验证连接
 
-4. **Sign and install the app, then give it your keys.** In `Config/Local.xcconfig`, set `STARDIVE_BUNDLE_PREFIX` to your prefix and `DEVELOPMENT_TEAM` to the team the runner build found.
+「已保存」只表示本机记录了配置。先在首页输入「打开计算器，计算 12 加 7，告诉我屏幕显示的结果」，点 **发送**。确认手机实际打开计算器、显示 19，且 Stardive 返回结果和总耗时。若只打开了应用，仍需检查模型调用和页面操作是否成功。
 
-   ```sh
-   cp Config/Local.xcconfig.example Config/Local.xcconfig
-   grep DEVELOPMENT_TEAM vendor/iCTRL/Config/Local.xcconfig    # your team
-   STARDIVE_DEVICE=<id> tools/run_on_phone.sh
-   OPENROUTER_API_KEY=... SONIOX_API_KEY=... tools/push_keys.sh
-   ```
+## 日常操作
 
-   The first launch asks for the microphone and reports a missing key, which the last command fixes.
+| 任务 | 操作 |
+| --- | --- |
+| 文字指令 | 在「输入要执行的指令」中写明目标应用、操作和停止条件，点 **发送**。执行中可点 **取消**。 |
+| 语音指令 | 授予麦克风和语音识别权限，点 **测试语音（10 秒）** 检查识别。回到首页按住 **按住说话**，看到识别文字后松开即执行。没有配置 Soniox 时使用 Apple 普通话识别。 |
+| 界面验收 | 开启 **直启 App · 应用内逐步操作**，以「打开 + 应用名」开头。优先直接启动并确认前台应用，失败后再尝试系统搜索。进入应用后按页面逐步操作。 |
+| 编辑与重试 | 收起键盘，点 **历史指令 → 编辑**，选择 **保存** 或 **保存并发送**。**重新发送** 会从头执行。本机保留最近 10 条指令及附图，可左滑删除。 |
+| 中断恢复 | 后台运行可能被系统中止。回到首页，若出现 **继续上次任务**，先核对当前页面再继续；不再执行可点 **放弃**。涉及写入的任务尤其要避免重复发送。 |
 
-5. **Talk.** Open Stardive and tap Talk. Approve the app's own pairing request the same way as in step 3, then leave the app and speak.
+### 用设计图验收一个弹窗
 
-The runner stops when the phone restarts; start it again with the `launch` command from step 2. If the Dynamic Island stays empty, turn on Live Activities under Settings → Apps → Stardive.
+1. 开启逐步操作，点 **添加设计图对照验证**，从相册选择预期界面。无设计图时也可以仅按文字验收。
+2. 在「可选 · 点击哪个控件后再验收」填写实际按钮文案，例如「添加」。这里填触发弹窗的控件名称，预期结果写在指令中。
+3. 输入「打开时钟，进入闹钟，点击添加。对照参考图检查标题、时间选择器和底部按钮，列出差异。不要保存闹钟。」按设备上的实际文案调整。
+4. 回看实际页面和任务报告。如果未触发目标控件、页面被遮挡或模型无法看图，不能据此判定样式通过。
 
-## How it works
+## 可选的 Mac 模型配置工具
 
-Your speech streams to Soniox, which returns words as you say them. The loop reads the screen through the runner (a screenshot and a numbered list of what's on it), and a vision model answers with action lines such as `tap 12`, `type "hello"` or `open "Maps"`. The defaults are DeepSeek V4.1 Flash with GPT-6.1 Terra as fallback, set in [`Presets.swift`](Core/ActionModels/Sources/ActionModels/Presets.swift).
+1. 运行 `swift MacConfig/Pair.swift`，把输出的公钥填入本机 Config/Local.xcconfig 的 STARDIVE_MAC_PUBLIC_KEY，重新构建并安装 Debug 版。私钥保留在本机。
+2. 运行 `PHONE_ID="<iPhone UDID>" MacConfig/build.sh`，工具会安装到 ~/Applications。
+3. USB 连接并解锁手机，保持 Stardive 在前台，打开「Stardive 模型配置」。停止当前会话后点 **重新读取**，确认 API 地址和模型 ID。已有密钥不会回显。
+4. 按上表填写自定义接口，点 **保存到 iPhone**。看到「已写入 iPhone 钥匙串并回读确认」后，再点 **重新读取** 核对。换地址时重新填写密钥，最后用手机发一条测试指令。
 
-| Folder | What's in it |
-|---|---|
-| [`App/`](App), [`Widgets/`](Widgets) | The iPhone app and its Live Activity |
-| [`Core/AgentLoop/`](Core/AgentLoop) | The turn logic: early start, interruption, the risk check |
-| [`Core/ActionModels/`](Core/ActionModels) | The prompt, the streaming parser and the model presets |
-| [`Core/RunnerClient/`](Core/RunnerClient) | The encrypted connection to the runner |
-| [`Core/SonioxSpeech/`](Core/SonioxSpeech) | Streaming speech recognition |
-| [`tools/`](tools) | Scripts for running tasks and timing them from a Mac |
-| [`vendor/iCTRL/`](vendor/iCTRL) | The on-phone runner |
+## 常见问题
 
-Each package has its own tests, which run on the Mac without a phone: `cd Core/AgentLoop && swift test`.
+- **配对超时或被拒绝**　检查 Runner 是否仍在运行、通知是否开启，重新发起配对并长按本次通知。
+- **Mac 连不上手机**　确认使用的是已配对的 USB 设备、手机已解锁、Stardive 停在首页，且 Debug 版构建时使用了当前 Mac 的公钥。
+- **接口返回 401 或 403**　检查密钥、模型权限和网络访问范围。**返回 404** 时核对最终请求路径和模型 ID。
+- **语音无反应**　先用文字发送同一任务。如果文字能运行，检查语音权限并重新进行 10 秒语音测试。
 
-## Privacy and safety
+## 数据与权限
 
-- **A model decides the taps.** It can do anything you can do by touching the phone, it makes mistakes, and text on screen can mislead it. The countdown is a check on control names, not a guarantee. Don't leave it unattended.
-- **What leaves the phone:** your speech goes to Soniox; what you said, a screenshot and the on-screen text go to the model provider through OpenRouter. There is no Stardive server.
-- **The runner** gives full control of the phone to whoever holds a paired key. Approve only the pairing requests you started.
-
-## Known limits
-
-- The runner is started from a Mac, and iOS shows an "Automation Running" banner and dims the screen while it's active.
-- Everything it hears is an instruction, so people talking nearby will interrupt it.
-- No sound cues yet, and a locked phone isn't handled.
-
-## License
-
-Stardive's source code uses the [Apache License 2.0](LICENSE). Touch input and screen reading on the phone are provided by [iCTRL](https://github.com/OpenMinis/iCTRL) by OpenMinis, also Apache 2.0, included in `vendor/iCTRL` with one method added for fast grouped taps; see [`vendor/VENDORED.md`](vendor/VENDORED.md). Stardive isn't affiliated with or endorsed by OpenAI.
+任务指令、界面元素、截图和参考图可能发送到配置的模型服务。请仅在获授权的设备和页面上使用。API Key 保存在手机钥匙串中。请勿提交本地配置、配对私钥或真机日志。

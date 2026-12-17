@@ -19,6 +19,7 @@ struct ChatCompletionsReply {
     private var finishReason: String?
     /// The start of the answer text, for errors about it.
     private var answerStart = ""
+    private var truncated = false
     /// Whether the endpoint sent `[DONE]`, after which nothing more belongs to the reply.
     private(set) var isComplete = false
 
@@ -51,6 +52,7 @@ struct ChatCompletionsReply {
             let content = choice.delta?.content ?? ""
             let reasoning = choice.delta?.reasoning ?? choice.delta?.reasoningContent ?? ""
             if firstToken == nil, !content.isEmpty || !reasoning.isEmpty { firstToken = elapsed }
+            if content.count > 200 - answerStart.count { truncated = true }
             if answerStart.count < 200 { answerStart += content.prefix(200 - answerStart.count) }
             actions += parser.feed(content)
         }
@@ -78,6 +80,18 @@ struct ChatCompletionsReply {
                 throw ActionModelError.badReply("the stream ended before the reply was complete")
             }
             actions = parser.finish()
+            // Only accept a complete, standalone, parameter-free navigation call.
+            if firstAction == nil, actions.isEmpty, !truncated, finishReason == nil || finishReason == "stop" {
+                let lines = answerStart.split(whereSeparator: { $0.isNewline })
+                    .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                for direction in SwipeDirection.allCases {
+                    if lines == ["<｜｜DSML｜｜ calls>", "<｜｜DSML｜｜ invoke name=\"swipe \(direction.rawValue)\">",
+                                 "</｜｜DSML｜｜ invoke>", "</｜｜DSML｜｜ calls>"] {
+                        actions = [.swipe(direction)]
+                        break
+                    }
+                }
+            }
             if !actions.isEmpty, firstAction == nil { firstAction = elapsed }
             guard firstAction != nil else {
                 let answer = answerStart.trimmingCharacters(in: .whitespacesAndNewlines)

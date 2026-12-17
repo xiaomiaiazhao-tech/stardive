@@ -7,6 +7,35 @@ extension RunnerClient: PhoneControl {
     /// chosen, labelled and numbered as `ElementList` describes. `capturedAt` is when the requests
     /// were sent.
     public func observe(includeImage: Bool) async throws -> Observation {
+        do {
+            return try await observeOnce(includeImage: includeImage)
+        } catch let error as RunnerError {
+            guard case let .rpc(code, message) = error, code == -32000,
+                  message.hasPrefix("page_source exceeded ") else { throw error }
+            // A timeout doesn't cancel the runner's UI work. Never replay gestures.
+            // Only acquire a fresh tree/image pair after the old read actually finished.
+            for delay in [0, 350, 750, 1400] {
+                try Task.checkCancellation()
+                if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+                guard let log = try? await call("logs", ["text": "page_source", "max_elements": 12], timeout: 2),
+                      let lines = log["lines"]?.arrayValue else { throw error }
+                if Self.readCompleted(lines.compactMap { $0.stringValue }) {
+                    try Task.checkCancellation()
+                    return try await observeOnce(includeImage: includeImage)
+                }
+            }
+            throw error
+        }
+    }
+
+    static func readCompleted(_ lines: [String]) -> Bool {
+        guard let timeout = lines.lastIndex(where: { $0.contains("⏱ TIMEOUT page_source ") }) else { return false }
+        let tail = lines.suffix(from: timeout + 1)
+        guard !tail.contains(where: { $0.contains("→ page_source") }) else { return false }
+        return tail.contains { $0.contains("⏱ ✓ page_source ") }
+    }
+
+    private func observeOnce(includeImage: Bool) async throws -> Observation {
         let sentAt = Date()
         async let page = call("page_source", ["visible_only": true])
         let jpeg = includeImage ? try await screenshot() : nil
@@ -73,7 +102,7 @@ extension RunnerClient: PhoneControl {
         return UInt64(min(seconds, 86_400) * 1_000_000_000)
     }
 
-    private func screenshot() async throws -> Data {
+    public func screenshot() async throws -> Data {
         let shot = try await call("screenshot", ["format": "jpeg", "scale": 1, "quality": 0.5])
         guard let encoded = shot["data"]?.stringValue, let jpeg = Data(base64Encoded: encoded) else {
             throw RunnerError.invalidResponse("screenshot returned no base64 image data")
@@ -143,9 +172,9 @@ extension RunnerClient: PhoneControl {
     /// Opens the app. The runner reports a refused open as a wrong or missing bundle id, which is
     /// also what it says on a locked phone; so after a refusal this asks `is_locked`, and throws
     /// `phoneLocked` when it is. Any other failure, or a failed check, is passed on as it came.
-    private func launch(_ bundleID: String) async throws {
+    private func launch(_ bundleID: String, timeout: TimeInterval = 30) async throws {
         do {
-            _ = try await call("launch_app", ["bundle_id": .string(bundleID)])
+            _ = try await call("launch_app", ["bundle_id": .string(bundleID)], timeout: timeout)
         } catch let refusal as RunnerError {
             guard case .rpc = refusal else { throw refusal }
             guard (try? await call("is_locked"))?["locked"]?.boolValue == true else { throw refusal }
@@ -156,6 +185,7 @@ extension RunnerClient: PhoneControl {
     /// The bundle id `resolve_app` finds for an app name, or nil when the lookup finds nothing or
     /// fails on the phone (for example an App Store search that timed out).
     private func bundleID(forApp name: String) async throws -> String? {
+        if name.range(of: #"^[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+){2,}$"#, options: .regularExpression) != nil { return name }
         let resolved: [String: JSONValue]
         do {
             resolved = try await call("resolve_app", ["text": .string(name)])
@@ -166,5 +196,63 @@ extension RunnerClient: PhoneControl {
         let exact = apps.first { $0["name"]?.stringValue?.caseInsensitiveCompare(name) == .orderedSame }
         guard let bundleID = (exact ?? apps.first)?["bundle_id"]?.stringValue, !bundleID.isEmpty else { return nil }
         return bundleID
+    }
+}
+
+/// Only the opening clause can name the app. Never use an in-app route.
+public struct LaunchTarget: Sendable {
+    public let name: String
+
+    public init?(_ instruction: String) {
+        guard let match = instruction.range(of: #"^\s*(?:请|帮我|请帮我)?(?:打开|启动|进入|open\s+)"#, options: [.caseInsensitive, .regularExpression]) else { return nil }
+        let clause = instruction[match.upperBound...].prefix { !"，,。；;、：:！!？?\n".contains($0) }
+        var app = clause.trimmingCharacters(in: .whitespaces)
+        if let end = app.range(of: #"(?:然后|并进入|并查看|并点击|并搜索|查看|点击|\s+-\s+|→)"#, options: .regularExpression) {
+            app = String(app[..<end.lowerBound])
+        }
+        app = app.replacingOccurrences(of: #"(?i)(?<=\p{Han})\s*app(?=\s|$|daily|beta|dev)"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        guard !app.isEmpty, app.count <= 48, !app.contains("/") else { return nil }
+        name = app
+    }
+
+    func exactID(_ entries: [JSONValue]) -> String? {
+        func key(_ s: String) -> String { s.lowercased().filter { !$0.isWhitespace } }
+        let ids = Set(entries.compactMap { item -> String? in
+            guard let id = item["bundle_id"]?.stringValue, !id.isEmpty,
+                  key(item["name"]?.stringValue ?? "") == key(name) || id == name else { return nil }
+            return id
+        })
+        return ids.count == 1 ? ids.first : nil
+    }
+}
+
+extension RunnerClient {
+    /// Resolve against local names only. Partial hits must not launch a different edition.
+    public func openInstalled(_ target: LaunchTarget, launchTimeout: TimeInterval = 6) async throws -> String? {
+        let result: [String: JSONValue]
+        do {
+            result = try await call("list_apps", timeout: 3)
+        } catch RunnerError.rpc { return nil }
+          catch RunnerError.timeout { return nil }
+        guard let id = target.exactID(result["apps"]?.arrayValue ?? []) else { return nil }
+        try Task.checkCancellation()
+        do {
+            try await launch(id, timeout: launchTimeout)
+        } catch RunnerError.timeout {
+            // The launch may have completed. Check foreground before suggesting search.
+        } catch RunnerError.rpc {
+            return nil
+        }
+        for delay in [0, 250, 500] {
+            try Task.checkCancellation()
+            if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+            do {
+                let info = try await call("page_source", ["visible_only": true, "max_depth": 1], timeout: 4)
+                if info["bundle_id"]?.stringValue == id { return id }
+            } catch RunnerError.timeout { return nil }
+              catch RunnerError.rpc { return nil }
+        }
+        return nil
     }
 }

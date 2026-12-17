@@ -263,6 +263,21 @@ final class TaskTests: XCTestCase {
         XCTAssertEqual(h.statusLines.suffix(2), ["error Model Error|The model returned no actions", "listening Listening"])
     }
 
+    func testLaunchRefusalUsesFreshScreenAndIgnoresGestures() async {
+        let h = Harness(screen: Screens.calculator)
+        var sheet = Screens.calculator
+        sheet.elements = []
+        sheet.appBundleID = "system"
+        h.phone.refuseLaunch(showing: sheet)
+        h.model.reply(.open(app: "Example"), .done(summary: "Opened"))
+        h.model.reply(.tap(element: 1), .say(text: "Please decide"), .done(summary: "Accepted"))
+        await h.say("open Example")
+        await h.backToListening()
+        XCTAssertEqual(h.model.requests.values.last?.observation, sheet)
+        XCTAssertEqual(h.phone.started.values, [.open(app: "Example")])
+        XCTAssertEqual(h.statusLines.suffix(2), ["error Phone Error|Please decide", "listening Listening"])
+    }
+
     func testAPhoneErrorEndsTheTaskAndTheLoopStaysUsable() async {
         let h = Harness(screen: Screens.calculator)
         h.phone.failNextPerform("The runner stopped responding")

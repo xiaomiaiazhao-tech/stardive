@@ -37,6 +37,7 @@ public enum ActionPrompt {
         - Emit every action you can decide from this screen, in order, then stop. Unless you \
         emitted done, you will then be shown the new screen. Stop after an action that leads to \
         a screen you cannot see yet.
+        - The next screen arrives automatically after navigation. Do not add wait after opening, tapping or swiping. Wait only for visible loading or an explicit user delay. When the requested destination is visible, finish immediately.
         - Prefer tap <n>. Use tap_xy only for something in the screenshot that no listed element \
         fits. Copy its y from a listed element in the same row and its x from one in the same \
         column; otherwise \(readPoint).
@@ -45,6 +46,7 @@ public enum ActionPrompt {
         - The dark pill at the top centre of the screenshot is this assistant's own status. Ignore it.
         - type needs a focused field: tap the field first unless the keyboard is up.
         - Right before an action that sends, posts, pays, buys or deletes, emit confirm "<what it will do>".
+        - If permission, consent or terms require a decision, stop and explain the choice with say. Never accept or dismiss it for the user.
         - Answer questions with say, from what is on the screen.
         - An instruction marked unfinished is cut off mid-sentence: the user is still speaking, \
         and you will be asked again as they say more. Emit only the steps that are already \
@@ -76,6 +78,10 @@ public enum ActionPrompt {
                 text += "\(ActionLine.format(action))\(target) -> \(step.outcome)\n"
             }
         }
+        if !request.sentenceUnfinished, request.history.count >= 2,
+           request.history.suffix(2).allSatisfy({ if case .wait = $0.action { return true }; return false }) {
+            text += "Two consecutive waits already ran. Unless the user requested waiting or playback time, do not keep waiting. A playing video is ready for navigation. Check the current screen and the requested swipe count; count successful swipes only. If blocked, explain with say and stop.\n"
+        }
         switch coordinates {
         case .points: text += "Screen: \(integer(observation.width))x\(integer(observation.height)) points"
         case .normalized1000: text += "Screen: positions 0-1000 across and down"
@@ -100,5 +106,47 @@ public enum ActionPrompt {
 
     private static func integer(_ value: Double) -> Int {
         value.isFinite ? Int(value.rounded()) : 0
+    }
+}
+
+/// Hints only. The model selects a target from the current observation.
+public enum VerificationPath {
+    private static func key(_ text: String) -> String {
+        text.lowercased().filter { !$0.isWhitespace && !$0.isPunctuation }
+    }
+
+    public static func reached(_ target: String, in steps: [CompletedStep]) -> Bool {
+        if target.isEmpty { return true }
+        let name = key(target)
+        return steps.contains { step in
+            guard step.outcome == "ok", !name.isEmpty,
+                  key(step.target) == name else { return false }
+            switch step.action { case .tap, .tapPoint: return true; default: return false }
+        }
+    }
+
+    public static func guidance(for target: String, request: ModelRequest) -> String {
+        let taps = request.history.filter { step in
+            guard step.outcome == "ok" else { return false }
+            switch step.action { case .tap, .tapPoint: return true; default: return false }
+        }
+        var text = "导航阶段。请按用户路径操作，最终需实际点击「\(target)」。勿把上次遗留的页面当作已执行。控件编号每屏都会重排。不要反复返回起点。"
+        text += "若打开应用后直接落在目标表单，这是旧页面。空白表单请先取消，再回到用户要求的起点重新进入；已有输入则停止保护草稿。"
+        if taps.count >= 4 && Array(taps.suffix(2)) == Array(taps.dropLast(2).suffix(2)) {
+            text += "最近两步已原样重复，当前路径无效。禁止再重复这组操作，退出错误分支后换入口。"
+        }
+        let options = request.observation.elements.filter { key($0.label) == key(target) }
+        let topTitle = options.contains { $0.kind == "StaticText" && $0.centerY < 110 }
+        let cancel = request.observation.elements.first { ["取消", "Cancel"].contains($0.label) && $0.kind == "Button" }
+        if topTitle, let cancel {
+            return "当前的同名文本是导航栏标题，尚未通过指定入口进入。请检查是否有未保存输入，空白表单下一步仅输出 tap \(cancel.index) 取消旧页，不要直接汇报。随后从用户指定的起点重新进入，禁止保存。"
+        }
+        if !options.isEmpty {
+            text += "当前同名控件：" + options.map { "#\($0.index) \($0.kind)" }.joined(separator: "、")
+            text += "。核对位置与类型，若为可点菜单项请用 tap 编号；不要点击标题冒充菜单。"
+        } else {
+            text += "目标不在当前控件列表。先识别当前所处层级，目标页面内优先查看溢出菜单（如 ⋯ 或 ⋮）、工具栏或加号。编辑、搜索和更多是不同入口。若进入编辑或多选模式，退出后换入口。避免点无关列表项。"
+        }
+        return text + "只输出下一步操作，不能完成请说明阻塞。"
     }
 }

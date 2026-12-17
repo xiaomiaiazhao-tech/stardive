@@ -24,10 +24,10 @@ final class SpeechPipeline {
     var onUtterance: ((String) -> Void)?
 
     /// Seconds without a transcript change that end an utterance.
-    var endpointSilence: TimeInterval = 0.7
+    var endpointSilence: TimeInterval = 1.6
 
     private let engine = AVAudioEngine()
-    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
     private let lock = NSLock()
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var buffers = 0
@@ -56,7 +56,9 @@ final class SpeechPipeline {
         guard status == .authorized else { throw Failure.speechDenied }
     }
 
-    func start() throws {
+    private var manualEndpoint = false
+
+    func start(manualEndpoint: Bool = false) throws {
         guard !running else { return }
         guard let recognizer, recognizer.isAvailable else { throw Failure.recognizerUnavailable }
 
@@ -73,6 +75,7 @@ final class SpeechPipeline {
         engine.prepare()
         try engine.start()
 
+        self.manualEndpoint = manualEndpoint
         running = true
         beginRecognition()
     }
@@ -149,7 +152,7 @@ final class SpeechPipeline {
             if text != current {
                 current = text
                 onPartial?(text)
-                scheduleEndpoint()
+                if !manualEndpoint { scheduleEndpoint() }
             }
             if result.isFinal {
                 finishUtterance()

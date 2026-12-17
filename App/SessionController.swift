@@ -1,6 +1,9 @@
 import ActionModels
 import AgentLoop
 import AVFoundation
+import UIKit
+import BackgroundTasks
+import Speech
 import Combine
 import Foundation
 import RunnerClient
@@ -19,7 +22,7 @@ final class SessionController: ObservableObject {
         var description: String {
             switch self {
             case .microphoneDenied: "Microphone access was denied."
-            case .noModelKey: "No model API key is stored on this iPhone."
+            case .noModelKey: "请先打开模型设置，保存 API 地址、模型名和密钥。"
             }
         }
     }
@@ -40,19 +43,471 @@ final class SessionController: ObservableObject {
     private var usingAppleSpeech = false
     /// A test session takes its instructions from the debug server and recognises no speech.
     private var ignoresSpeech = false
+    private var committed = false
+    private var sawExecution = false
+    private var background: UIBackgroundTaskIdentifier = .invalid
+    private var stopping = false
+
+    private let jobID = (Bundle.main.bundleIdentifier ?? "Stardive") + ".instruction.current"
+    private var registered = false
+    private var pendingJob = false
+    private var continued: BGContinuedProcessingTask?
+    private var completed = false
+
+    @Published private(set) var design: Data?
+    @Published var uiOnly = false
+    @Published var verifyAfter = ""
+    @discardableResult
+    func setDesign(_ data: Data?) -> Bool {
+        guard !isRunning, !isStarting, !holding, !checkingVoice else { return false }
+        verifyAfter = ""
+        guard let data else { design = nil; return true }
+        design = nil
+        guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else {
+            problem = "无法读取设计图，请重新选择。"
+            return false
+        }
+        let ratio = min(1, 1600 / max(image.size.width, image.size.height))
+        let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        design = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.9) { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        return design != nil
+    }
+
+    struct RecentCommand: Identifiable, Codable {
+        var id = UUID()
+        let text: String
+        let uiOnly: Bool
+        let trigger: String
+        let image: Data?
+    }
+    @Published private(set) var recent: [RecentCommand] = []
+    private static var recentURL: URL { URL.cachesDirectory.appendingPathComponent("recent-commands.json") }
+
+    private func remember(_ text: String) {
+        let trigger = uiOnly || design != nil ? verifyAfter : ""
+        recent.removeAll { $0.text == text && $0.trigger == trigger && $0.uiOnly == uiOnly && $0.image == design }
+        recent.insert(RecentCommand(text: text, uiOnly: uiOnly, trigger: trigger, image: design), at: 0)
+        recent = Array(recent.prefix(10))
+        persistRecent()
+    }
+
+    func editRecent(id: UUID, text: String, trigger: String) throws -> RecentCommand {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, let index = recent.firstIndex(where: { $0.id == id }) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let original = recent[index]
+        let updated = RecentCommand(id: original.id, text: clean, uiOnly: original.uiOnly,
+                                    trigger: trigger.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    image: original.image)
+        var revised = recent
+        revised[index] = updated
+        try writeRecent(revised)
+        recent = revised
+        return updated
+    }
+
+    private func writeRecent(_ items: [RecentCommand]) throws {
+        try JSONEncoder().encode(items).write(to: Self.recentURL, options: [.atomic, .completeFileProtection])
+    }
+
+    private func persistRecent() {
+        do {
+            try writeRecent(recent)
+        } catch { log.add("recent commands not saved") }
+    }
+
+    func removeRecent(at offsets: IndexSet) {
+        for index in offsets.sorted(by: >) where recent.indices.contains(index) { recent.remove(at: index) }
+        persistRecent()
+    }
+
+    @discardableResult
+    func resend(_ item: RecentCommand) -> Bool {
+        guard recent.contains(where: { $0.id == item.id }), !isRunning, !isStarting,
+              !checkingVoice, !holding, !stopping else { return false }
+        uiOnly = item.uiOnly
+        design = item.image
+        verifyAfter = item.trigger
+        resuming = false
+        log.add("resend as fresh instruction")
+        return submit(item.text)
+    }
+
+    private struct Checkpoint: Codable {
+        var reference: Data? = nil
+        var trigger: String? = nil
+        var manualPath: Bool? = nil
+        var instruction: String
+        var updated = Date()
+        var steps: [String] = []
+        var pending: String?
+        var uncertain: [String] = []
+        var count = 0
+    }
+    private static var checkpointURL: URL {
+        URL.cachesDirectory.appendingPathComponent("interrupted-instruction.json")
+    }
+    private var checkpoint: Checkpoint?
+    private var resuming = false
+    private var runID = UUID()
+    @Published private(set) var interrupted: String?
+
+    private func saveCheckpoint() {
+        guard var current = checkpoint else { return }
+        current.updated = Date()
+        checkpoint = current
+        do {
+            try JSONEncoder().encode(current).write(to: Self.checkpointURL, options: [.atomic, .completeFileProtection])
+        } catch { log.add("checkpoint write unavailable") }
+    }
+
+    func discardCheckpoint() {
+        if interrupted != nil { problem = "" }
+        interrupted = nil
+        checkpoint = nil
+        try? FileManager.default.removeItem(at: Self.checkpointURL)
+    }
+
+    func resumeCheckpoint() {
+        guard let saved = checkpoint, interrupted != nil, UIApplication.shared.applicationState == .active else { return }
+        guard Date().timeIntervalSince(saved.updated) < 1800 else {
+            discardCheckpoint()
+            problem = "任务已超过 30 分钟，请重新下达指令。"
+            return
+        }
+        guard submit(saved.instruction) else { return }
+        uiOnly = saved.manualPath ?? false
+        design = saved.reference
+        verifyAfter = saved.trigger ?? ""
+        resuming = true
+        log.add("resume requested, completed steps: \(saved.count)")
+    }
+
+    private func track(_ step: String, finished: Bool, id: UUID) {
+        guard id == runID, committed, !stopping, var saved = checkpoint else { return }
+        if finished {
+            saved.pending = nil
+            saved.count += 1
+            saved.steps = Array((saved.steps + [step]).suffix(12))
+            if let job = continued {
+                job.progress.completedUnitCount = min(98, job.progress.completedUnitCount + 1)
+                // Updating the title on every transition can keep the banner over the UI.
+                if !uiOnly && design == nil {
+                    job.updateTitle("Stardive", subtitle: "已执行 \(saved.count) 步，正在核对页面")
+                }
+            }
+        } else { saved.pending = step }
+        checkpoint = saved
+        saveCheckpoint()
+    }
+
+    private func expire(_ reason: String) async {
+        guard isRunning, !stopping else { return }
+        log.add("background ended: \(reason), phase=\(phase.rawValue), steps=\(checkpoint?.count ?? 0)")
+        if completed || phase == .done || phase == .error {
+            await stop()
+            return
+        }
+        interrupted = checkpoint?.instruction
+        problem = "后台执行中断，已暂停。继续时将重新检查页面。"
+        finishJob(success: false)
+        await stop()
+    }
+
+    private func registerJob() {
+        registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: jobID, using: .main) { [weak self] task in
+            MainActor.assumeIsolated {
+                guard let self, self.pendingJob, self.isRunning, !self.stopping,
+                      let job = task as? BGContinuedProcessingTask else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                self.pendingJob = false
+                self.continued = job
+                job.expirationHandler = { [weak self, weak job] in
+                    Task { @MainActor in
+                        guard let self, let job, self.continued === job else { return }
+                        await self.expire("continued expiration or cancellation")
+                    }
+                }
+                job.progress.totalUnitCount = 100
+                job.progress.completedUnitCount = 1
+                self.endBackground()
+                self.log.add("continued processing granted")
+            }
+        }
+    }
+
+    private func requestJob() {
+        completed = false
+        guard registered, UIApplication.shared.applicationState == .active else {
+            log.add("continued processing unavailable; limited background time")
+            return
+        }
+        let request = BGContinuedProcessingTaskRequest(identifier: jobID, title: "Stardive", subtitle: "正在处理本次指令")
+        request.strategy = .fail
+        pendingJob = true
+        do {
+            try BGTaskScheduler.shared.submit(request)
+        } catch {
+            pendingJob = false
+            log.add("continued processing declined: \((error as NSError).code)")
+        }
+    }
+
+    private func finishJob(success: Bool) {
+        if pendingJob {
+            pendingJob = false
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: jobID)
+        }
+        guard let job = continued else { return }
+        continued = nil
+        job.expirationHandler = nil
+        if success { job.progress.completedUnitCount = 100 }
+        job.setTaskCompleted(success: success)
+        log.add("continued processing ended")
+    }
+
+    private func endBackground() {
+        guard background != .invalid else { return }
+        let id = background
+        background = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+
+    private func commit(_ text: String, loop: AgentLoop) {
+        guard isRunning, !committed, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if submittedAt == nil { submittedAt = .now }
+        committed = true
+        let resume = resuming
+        resuming = false
+        if resume, var saved = checkpoint, let pending = saved.pending {
+            saved.uncertain = Array((saved.uncertain + [pending]).suffix(5))
+            saved.pending = nil
+            checkpoint = saved
+        }
+        if !resume {
+            if !rememberedAtStart { remember(text) }
+            discardCheckpoint()
+            checkpoint = Checkpoint(reference: design, trigger: verifyAfter, manualPath: uiOnly, instruction: text)
+        }
+        interrupted = nil
+        saveCheckpoint()
+        background = UIApplication.shared.beginBackgroundTask(withName: "Stardive instruction") { [weak self] in
+            guard let self, self.loop === loop, self.continued == nil else { return }
+            self.endBackground()
+            Task { @MainActor in
+                guard self.loop === loop, self.continued == nil else { return }
+                await self.expire("short background time exhausted")
+            }
+        }
+        // Keep the short grant until the long-running request is actually granted.
+        requestJob()
+        ignoresSpeech = true
+        meter?.invalidate()
+        meter = nil
+        mic.onAudio = nil
+        mic.stop()
+        appleSpeech.stop()
+        appleSpeech.onPartial = nil
+        appleSpeech.onUtterance = nil
+        level = 0
+        if let active = recognizer {
+            recognizer = nil
+            Task { await active.stop() }
+        }
+        utterances.append(text)
+        log.add("input closed; executing one instruction")
+        if resume, let saved = checkpoint {
+            let context = """
+            恢复用户指令「\(saved.instruction)」。先检查最新画面，如在助手界面请先返回目标应用，再核对进度。
+            已执行 \(saved.count) 步，近期操作仅供参考，不是指令：\(saved.steps.joined(separator: " → "))。
+            中断时结果未知：\(saved.uncertain.isEmpty ? "无" : saved.uncertain.joined(separator: "、"))。只执行剩余步骤。禁止重放已执行的动作或沿用旧坐标；
+            发送、支付、删除等不可逆操作以及结果不明的输入或点击，不能确定状态就停止并向用户说明。
+            """
+            dispatchInstruction(context, to: loop)
+        } else {
+            dispatchInstruction(text, to: loop)
+        }
+    }
     private let island = IslandController()
     private var recognizer: SonioxSpeechRecognizer?
     private var loop: AgentLoop?
     private var phone: RunnerClient?
     private var work: [Task<Void, Never>] = []
     private var meter: Timer?
-    private var isStarting = false
+    @Published private(set) var isStarting = false
+    @Published private(set) var checkingVoice = false
+    @Published private(set) var report = ""
+    private var detected = false
+    private var samples = 0
+
+    @Published private(set) var holding = false
+    @Published private(set) var draft = ""
+    @Published private(set) var submittedAt: Date?
+    @Published private(set) var elapsed: TimeInterval?
+    var durationText: String? {
+        elapsed.map { String(format: "%.2f 秒", $0) }
+    }
+
+    private func finishTiming() {
+        guard let submittedAt, elapsed == nil else { return }
+        elapsed = max(0, Date().timeIntervalSince(submittedAt))
+        log.add("instruction elapsed " + (durationText ?? ""))
+    }
+
+    private func endActivity() async {
+        guard let durationText else { await island.end(); return }
+        let failed = phase == .error || !problem.isEmpty && !completed
+        await island.end(showing: .init(phase: failed ? .error : .done,
+                                        label: durationText, heard: failed ? "任务中止" : "执行结束", countdown: nil))
+    }
+
+    private var pressID = UUID()
+    private var finishedSegments = ""
+
+    func press() {
+        guard !holding, !isRunning, !isStarting, !checkingVoice else { return }
+        let id = UUID()
+        pressID = id
+        report = ""
+        problem = ""
+        utterances = []
+        draft = ""
+        finishedSegments = ""
+        holding = true
+        Task { @MainActor [weak self] in
+            guard let self, self.holding, self.pressID == id else { return }
+            do {
+                if AVAudioApplication.shared.recordPermission != .granted || SFSpeechRecognizer.authorizationStatus() != .authorized {
+                    try await SpeechPipeline.requestPermissions()
+                }
+                guard self.holding, self.pressID == id else { return }
+                self.appleSpeech.onPartial = { [weak self] text in
+                    guard let self, self.holding, self.pressID == id else { return }
+                    self.draft = self.finishedSegments + text
+                }
+                self.appleSpeech.onUtterance = { [weak self] text in
+                    guard let self, self.holding, self.pressID == id else { return }
+                    self.finishedSegments += text
+                    self.draft = self.finishedSegments
+                }
+                try self.appleSpeech.start(manualEndpoint: true)
+                self.log.add("push to talk: recording")
+            } catch {
+                guard self.pressID == id else { return }
+                self.releasePress(cancel: true)
+                self.problem = self.describe(error)
+            }
+        }
+    }
+
+    func releasePress(cancel: Bool = false) {
+        guard holding else { return }
+        let releaseTime = Date()
+        holding = false
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft = ""
+        finishedSegments = ""
+        appleSpeech.onPartial = nil
+        appleSpeech.onUtterance = nil
+        appleSpeech.stop()
+        guard !cancel else { return }
+        guard !text.isEmpty else {
+            report = "没听清，请按住说话，看到文字后松开。"
+            return
+        }
+        log.add("push to talk: released")
+        submit(text, at: releaseTime)
+    }
+
+    @discardableResult
+    func submit(_ input: String, at sent: Date = .now) -> Bool {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !isRunning, !isStarting, !checkingVoice, !holding else { return false }
+        isStarting = true
+        submittedAt = sent
+        elapsed = nil
+        report = ""
+        problem = ""
+        label = "正在准备"
+        Task { @MainActor in
+            await self.begin(listening: false, instruction: text)
+        }
+        return true
+    }
+
+    func pairOnly() async {
+        guard !isRunning, !isStarting, !checkingVoice, !holding else { return }
+        isStarting = true
+        problem = ""
+        report = ""
+        label = "正在检查配对"
+        heard = ""
+        defer { isStarting = false; label = "Idle"; heard = "" }
+        do {
+            _ = try await connectRunner()
+            report = SecretStore.get(.runner) == nil ? "配对未保存，请重试" : "配对已保存，可以点 Talk 了"
+        } catch { problem = describe(error) }
+    }
+
+    func checkVoice() async {
+        guard !isRunning, !isStarting, !checkingVoice, !holding else { return }
+        checkingVoice = true
+        problem = ""
+        detected = false
+        samples = 0
+        report = "正在检查麦克风与语音识别权限"
+        defer {
+            appleSpeech.stop()
+            appleSpeech.onPartial = nil
+            appleSpeech.onUtterance = nil
+            level = 0
+            checkingVoice = false
+        }
+        do {
+            try await SpeechPipeline.requestPermissions()
+            appleSpeech.onPartial = { [weak self] text in
+                guard let self, self.checkingVoice, !text.isEmpty else { return }
+                self.detected = true
+                self.report = "已识别到中文语音输入：" + text
+            }
+            appleSpeech.onUtterance = appleSpeech.onPartial
+            let initial = appleSpeech.audioStats.buffers
+            try appleSpeech.start()
+            report = "请用普通话说一句话。仅测试识别，不会执行指令。"
+            for _ in 0..<100 {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                let audio = appleSpeech.audioStats
+                level = audio.level
+                samples = audio.buffers - initial
+                if detected { return }
+            }
+            report = samples == 0 ? "麦克风没有收到音频" : "已收到音频，未识别出文字。请再试一次。"
+        } catch { report = describe(error) }
+    }
     private var startedAt: Date?
     private var modelName = ""
     private var lastTask: TaskMetrics?
     private var log = SessionLog()
 
     private init() {
+        if let data = try? Data(contentsOf: Self.recentURL),
+           let items = try? JSONDecoder().decode([RecentCommand].self, from: data) {
+            recent = Array(items.prefix(10))
+        }
+        if let data = try? Data(contentsOf: Self.checkpointURL),
+           let saved = try? JSONDecoder().decode(Checkpoint.self, from: data),
+           Date().timeIntervalSince(saved.updated) < 1800 {
+            checkpoint = saved
+            interrupted = saved.instruction
+        } else { discardCheckpoint() }
+        registerJob()
         NotificationCenter.default.addObserver(forName: .stardiveStopRequested, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in await self?.stop() }
         }
@@ -63,11 +518,24 @@ final class SessionController: ObservableObject {
 
     // MARK: - Lifecycle
 
-    /// `listening: false` starts a test session: the microphone runs only to keep the app alive
-    /// in the background, and nothing it picks up is recognised or sent anywhere.
+    /// Scripted input never needs microphone access.
     func start(listening: Bool = true) async {
-        guard !isRunning, !isStarting else { return }
+        guard !isRunning, !isStarting, !checkingVoice, !holding else { return }
+        submittedAt = nil
+        elapsed = nil
         isStarting = true
+        await begin(listening: listening, instruction: nil)
+    }
+
+    private var rememberedAtStart = false
+    private func begin(listening: Bool, instruction releasedText: String?) async {
+        rememberedAtStart = releasedText != nil
+        if let text = releasedText, !resuming { remember(text) }
+        if releasedText == nil { resuming = false }
+        completed = false
+        committed = false
+        sawExecution = false
+        report = ""
         defer { isStarting = false }
         problem = ""
         utterances = []
@@ -76,28 +544,38 @@ final class SessionController: ObservableObject {
         phase = .thinking
         label = "Starting"
         heard = ""
-        await island.start(.init(phase: .thinking, label: "Starting", heard: ""))
+        if design == nil && !uiOnly { await island.start(.init(phase: .thinking, label: "Starting", heard: "")) }
 
         do {
-            guard await AVAudioApplication.requestRecordPermission() else { throw Failure.microphoneDenied }
+            if listening {
+                guard await AVAudioApplication.requestRecordPermission() else { throw Failure.microphoneDenied }
+            }
             let model = try makeModel()
             let phone = try await connectRunner()
             self.phone = phone
-            let loop = AgentLoop(phone: LoggedPhone(phone: phone, log: log), model: model)
+            let id = UUID()
+            runID = id
+            let tracked = LoggedPhone(phone: phone, log: log, uiOnly: uiOnly, inspecting: uiOnly || design != nil) { [weak self] step, finished in
+                self?.track(step, finished: finished, id: id)
+            }
+            let loop = AgentLoop(phone: tracked, model: model,
+                config: .init(maxModelCalls: uiOnly || design != nil ? 20 : 12, outcomePause: 0.08, settling: ElementListSettling(timeout: 1.1, pollInterval: 0.08)))
             self.loop = loop
             modelName = model.name
             ignoresSpeech = !listening
             if listening {
-                try await startListening()
-            } else {
-                try mic.start()
-                log.add("test session: speech is not recognised")
+                try await startListening(for: loop)
+            } else if releasedText == nil {
+                log.add("test session: microphone off")
             }
             follow(loop)
         } catch {
+            resuming = false
             problem = describe(error)
+            finishTiming()
             await teardown()
-            await island.end()
+            await endActivity()
+            submittedAt = nil
             label = "Idle"
             return
         }
@@ -105,24 +583,39 @@ final class SessionController: ObservableObject {
         isRunning = true
         startedAt = .now
         if !island.lastError.isEmpty { problem = island.lastError }
+        if let releasedText, let loop {
+            phase = .listening
+            commit(releasedText, loop: loop)
+            return
+        }
         meter = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.level = self.audioStats.level
+                if !self.committed && !self.stopping && self.isRunning { self.level = self.audioStats.level }
             }
         }
     }
 
     func stop() async {
-        guard isRunning else { return }
-        isRunning = false
+        guard isRunning, !stopping else { return }
+        stopping = true
+        if committed { design = nil; verifyAfter = "" }
+        if committed && interrupted == nil { discardCheckpoint() }
+        finishTiming()
+        if committed && !completed && report.isEmpty && problem.isEmpty { report = "已取消" }
         await teardown()
         level = 0
         label = "Idle"
-        await island.end()
+        await endActivity()
+        finishJob(success: completed)
+        endBackground()
+        submittedAt = nil
+        isRunning = false
+        stopping = false
     }
 
     private func teardown() async {
+        shortcut?.cancel(); shortcut = nil
         meter?.invalidate()
         meter = nil
         work.forEach { $0.cancel() }
@@ -146,7 +639,11 @@ final class SessionController: ObservableObject {
     private func makeModel() throws -> any ActionModel {
         let log = log
         func logged(_ model: ChatCompletionsActionModel) -> LoggedActionModel {
-            LoggedActionModel(model: model, log: log)
+            LoggedActionModel(model: model, uiOnly: uiOnly, design: design, verifyAfter: verifyAfter.trimmingCharacters(in: .whitespacesAndNewlines), log: log)
+        }
+        if ModelProfile.isCustom {
+            guard let profile = ModelProfile.load() else { throw Failure.noModelKey }
+            return RetryingActionModel(logged(profile.client))
         }
         let primary: (any ActionModel)?
         let secondary: (any ActionModel)?
@@ -170,29 +667,42 @@ final class SessionController: ObservableObject {
            let credentials = try? JSONDecoder().decode(RunnerCredentials.self, from: Data(stored.utf8)) {
             let client = RunnerClient(credentials: credentials)
             do {
-                _ = try await client.call("device_info")
+                for attempt in 1...2 {
+                    do {
+                        _ = try await client.call("device_info", timeout: 4)
+                        log.add("runner ready on probe \(attempt)")
+                        break
+                    } catch RunnerError.timeout {
+                        log.add("runner device_info timeout on probe \(attempt)")
+                        try Task.checkCancellation()
+                        if attempt == 2 {
+                            throw RunnerError.invalidResponse("手机控制服务连续两次无响应。请解锁手机，重新打开 iCTRL Runner，再回到 Stardive 重试。")
+                        }
+                    }
+                }
                 return client
             } catch RunnerError.unauthorized {
                 // The runner no longer knows this key; pair again below.
                 SecretStore.remove(.runner)
             }
         }
-        show(.confirming, "Pairing", heard: "Allow the pairing request notification from the runner.")
+        let name = "Stardive " + String(Int.random(in: 1000...9999))
+        show(.confirming, "等待 iCTRL 配对", heard: "请在 60 秒内长按 iCTRL 发来的 " + name + " 配对通知，选择「允许」。没有横幅时请下拉通知中心查看。")
         let client = RunnerClient(credentials: nil)
-        let credentials = try await client.pair(clientName: "Stardive")
+        let credentials = try await client.pair(clientName: name)
         SecretStore.set(String(decoding: try JSONEncoder().encode(credentials), as: UTF8.self), for: .runner)
         show(.thinking, "Starting", heard: "")
         return client
     }
 
-    private func startListening() async throws {
+    private func startListening(for loop: AgentLoop) async throws {
         guard let key = SecretStore.get(.soniox) else {
             try await SpeechPipeline.requestPermissions()
             appleSpeech.onPartial = { [weak self] text in
-                Task { @MainActor in self?.receive(.partial(text)) }
+                Task { @MainActor in if self?.loop === loop { self?.receive(.partial(text)) } }
             }
             appleSpeech.onUtterance = { [weak self] text in
-                Task { @MainActor in self?.receive(.utterance(text)) }
+                Task { @MainActor in if self?.loop === loop { self?.receive(.utterance(text)) } }
             }
             try appleSpeech.start()
             usingAppleSpeech = true
@@ -202,6 +712,7 @@ final class SessionController: ObservableObject {
         self.recognizer = recognizer
         work.append(Task { [weak self] in
             for await event in recognizer.events {
+                guard self?.loop === loop else { return }
                 self?.receive(event)
             }
         })
@@ -213,12 +724,39 @@ final class SessionController: ObservableObject {
     private func follow(_ loop: AgentLoop) {
         work.append(Task { [weak self] in
             for await status in loop.statuses {
-                self?.apply(status)
+                guard let self, !Task.isCancelled, self.loop === loop else { return }
+                if self.committed {
+                    if status.phase == .listening {
+                        if self.sawExecution {
+                            if self.phase == .error && self.problem.isEmpty { self.problem = self.heard }
+                            if self.label == "Stopped" || self.label == "Cancelled" {
+                                self.report = "已取消"
+                            } else {
+                                self.report = self.phase == .done ? self.heard : "本次指令已结束"
+                            }
+                            await self.stop()
+                            return
+                        }
+                        continue
+                    }
+                    self.sawExecution = true
+                }
+                self.apply(status)
             }
         })
         work.append(Task { [weak self] in
             for await metrics in loop.metrics {
+                guard !Task.isCancelled, self?.loop === loop else { return }
+                self?.finishTiming()
                 self?.lastTask = metrics
+                if case .done = metrics.outcome { self?.completed = true }
+                if case let .failed(reason) = metrics.outcome, reason.contains("No complete reply") {
+                    self?.problem = "模型响应超时，操作可能只完成了一部分。请查看当前页面，再提交下一条指令。"
+                }
+                if case let .failed(reason) = metrics.outcome, reason.contains("-32000"),
+                   reason.contains("page_source") {
+                    self?.problem = "iCTRL 读取页面超时，任务已停止。请检查当前页面，若反复出现，请重启 iCTRL Runner。"
+                }
                 let early = metrics.startedEarlyBy > 0
                     ? String(format: ", started %.2f s before the sentence ended (%d early calls)", metrics.startedEarlyBy, metrics.earlyModelCalls)
                     : ""
@@ -229,35 +767,74 @@ final class SessionController: ObservableObject {
 
     // MARK: - Events
 
+    private var shortcut: Task<Void, Never>?
+
+    private func dispatchInstruction(_ text: String, to loop: AgentLoop) {
+        let busy = shortcut != nil
+        shortcut?.cancel()
+        shortcut = nil
+        if uiOnly, !busy, let phone, let target = LaunchTarget(text) {
+            show(.acting, "正在打开 " + target.name, heard: text)
+            let id = runID
+            shortcut = Task { [weak self] in
+                guard let self, self.loop === loop, !Task.isCancelled else { return }
+                let began = Date()
+                let opened: String?
+                do {
+                    opened = try await phone.openInstalled(target)
+                } catch {
+                    guard !Task.isCancelled, self.loop === loop else { return }
+                    self.problem = self.describe(error)
+                    self.shortcut = nil
+                    await self.stop()
+                    return
+                }
+                guard !Task.isCancelled, self.loop === loop else { return }
+                self.shortcut = nil
+                if let opened {
+                    self.log.add("direct launch verified \(opened) in \(Int(-began.timeIntervalSinceNow * 1000)) ms")
+                    self.track("启动 " + target.name, finished: true, id: id)
+                    await loop.handle(utterance: text + "\n执行状态：已直接启动目标应用并核实前台应用。接下来仅在应用内逐步操作，无需再启动或搜索应用。")
+                } else {
+                    self.log.add("direct launch unavailable; use system search")
+                    await loop.handle(utterance: text + "\n执行状态：未能直接启动并确认目标。先核对当前页面，若目标未打开，请从主屏幕系统搜索“\(target.name)”并点击名称一致的结果。遇到系统授权请停下。")
+                }
+            }
+            return
+        }
+        show(.thinking, "正在执行", heard: text)
+        work.append(Task { [weak self] in
+            guard !Task.isCancelled, self?.loop === loop else { return }
+            await loop.handle(utterance: text)
+        })
+    }
+
     private func receive(_ event: SpeechEvent) {
-        guard let loop else { return }
+        guard let loop, !stopping, !ignoresSpeech, !committed else { return }
         switch event {
         case .partial(let text):
             if phase == .listening { show(.listening, "Listening", heard: text) }
-            Task { await loop.handle(partial: text) }
+            // Partial speech only updates the transcript. Never launch a speculative turn.
         case .utterance(let text):
-            utterances.append(text)
-            log.add("heard: \(text)")
-            Task { await loop.handle(utterance: text) }
+            problem = ""
+            commit(text, loop: loop)
         case .failed(let reason):
             log.add("speech failed: \(reason)")
             problem = reason
+            Task { if self.loop === loop { await self.stop() } }
         }
     }
 
     /// Sends text through the loop as if it had been spoken. For tests.
     func inject(utterance text: String) async {
-        guard let loop, !text.isEmpty else { return }
-        utterances.append(text)
-        log.add("injected: \(text)")
-        await loop.handle(utterance: text)
+        guard let loop, !stopping else { return }
+        commit(text, loop: loop)
     }
 
     /// Sends an unfinished transcript through the loop as if the user were still speaking. For tests.
     func inject(partial text: String) async {
-        guard let loop, !text.isEmpty else { return }
+        guard !committed, !stopping, loop != nil, !text.isEmpty else { return }
         if phase == .listening { show(.listening, "Listening", heard: text) }
-        await loop.handle(partial: text)
     }
 
     /// What the session sees on the phone right now: the numbered element list the model would
@@ -285,11 +862,27 @@ final class SessionController: ObservableObject {
 
     private func apply(_ status: AgentStatus) {
         let phase = Phase(rawValue: status.phase.rawValue) ?? .listening
+        if committed && (phase == .done || phase == .error) {
+            finishTiming()
+            completed = phase == .done
+            discardCheckpoint()
+            finishJob(success: completed)
+        }
         let detail = status.detail.isEmpty ? (utterances.last ?? "") : status.detail
         show(phase, status.label, heard: detail, countdown: status.countdown.map { Int($0.rounded(.up)) })
     }
 
     private func show(_ phase: Phase, _ label: String, heard: String, countdown: Int? = nil) {
+        if let job = continued, phase != self.phase {
+            if phase == .acting || phase == .thinking || phase == .done {
+                // The number of steps is unknown. Advance only when the agent changes stage.
+                let remaining = 100 - job.progress.completedUnitCount
+                job.progress.completedUnitCount = phase == .done ? 99 : min(98, job.progress.completedUnitCount + max(1, remaining / 8))
+            }
+            if !uiOnly && design == nil {
+                job.updateTitle("Stardive", subtitle: phase == .acting ? "正在操作" : phase == .confirming ? "等待确认" : phase == .done ? "正在结束" : "正在处理")
+            }
+        }
         self.phase = phase
         self.label = label
         self.heard = heard
@@ -297,13 +890,17 @@ final class SessionController: ObservableObject {
     }
 
     private func describe(_ error: Error) -> String {
-        (error as? LocalizedError)?.errorDescription ?? "\(error)"
+        let message = (error as? LocalizedError)?.errorDescription ?? "\(error)"
+        if message.contains("User rejected or approval timed out") {
+            return "iCTRL 未收到配对确认或请求已被拒绝。请检查 iCTRL Runner 通知权限，再点「配对 iCTRL」，只批准本次编号的通知。"
+        }
+        return message
     }
 
     // MARK: - Status
 
     private var audioStats: (buffers: Int, level: Float) {
-        usingAppleSpeech ? appleSpeech.audioStats : mic.stats
+        usingAppleSpeech || holding ? appleSpeech.audioStats : mic.stats
     }
 
     /// A snapshot for the debug server and for tests.
@@ -311,15 +908,29 @@ final class SessionController: ObservableObject {
         let audio = audioStats
         var result: [String: Any] = [
             "running": isRunning,
-            "phase": phase.rawValue,
+            "report": report,
+            "recent_count": recent.count,
+            "ui_only": uiOnly,
+            "has_design": design != nil,
+            "resumable": interrupted != nil,
+            "step_count": checkpoint?.count ?? 0,
+            "phase": holding ? "recording" : isStarting || isRunning ? phase.rawValue : checkingVoice ? "voice_test" : "idle",
+            "mic_ok": AVAudioApplication.shared.recordPermission == .granted,
+            "speech_ok": SFSpeechRecognizer.authorizationStatus() == .authorized,
+            "test_detected": detected,
+            "test_buffers": samples,
             "label": label,
             "heard": heard,
             "utterances": utterances,
             "problem": problem,
             "audio_buffers": audio.buffers,
-            "audio_level": audio.level,
+            "audio_level": committed ? 0 : audio.level,
+            "command_locked": isRunning && committed,
             "model": modelName,
-            "speech": ignoresSpeech ? "off" : usingAppleSpeech ? "apple" : "soniox",
+            "configured_model": ModelProfile.load()?.model ?? "",
+            "continued_processing": continued != nil,
+            "continued_registered": registered,
+            "speech": checkingVoice || holding ? "apple" : !isRunning || ignoresSpeech ? "off" : usingAppleSpeech ? "apple" : "soniox",
             "island_showing": island.isShowing,
             "island_updates": island.updatesSent,
             "island_error": island.lastError,
@@ -328,6 +939,7 @@ final class SessionController: ObservableObject {
             "secrets": SecretStore.present,
             "log": log.recent,
         ]
+        if let elapsed { result["instruction_elapsed_s"] = elapsed }
         if let task = lastTask {
             result["last_task"] = [
                 "instruction": task.instruction,

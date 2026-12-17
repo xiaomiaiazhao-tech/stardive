@@ -137,7 +137,7 @@ final class FakePhone: PhoneControl, @unchecked Sendable {
     private var reaction: (@Sendable (Action) -> Observation?)?
     private var gate: Gate?
     private var gateHonoursCancellation = false
-    private var nextPerformFailure: String?
+    private var nextPerformFailure: (any Error)?
     private var nextObserveFailure: String?
     private var clock: TestClock?
     private var performSeconds: TimeInterval = 0
@@ -203,8 +203,12 @@ final class FakePhone: PhoneControl, @unchecked Sendable {
         lock.withLock { requestsInFlight -= 1 }
     }
 
+    func refuseLaunch(showing screen: Observation) {
+        lock.withLock { nextPerformFailure = LaunchEvidence(screen: screen) }
+    }
+
     func failNextPerform(_ text: String) {
-        lock.withLock { nextPerformFailure = text }
+        lock.withLock { nextPerformFailure = FakeFailure(text) }
     }
 
     func failNextObserve(_ text: String) {
@@ -239,14 +243,14 @@ final class FakePhone: PhoneControl, @unchecked Sendable {
         beginRequest()
         defer { endRequest() }
         started.append(action)
-        let (gate, honoursCancellation, failure) = lock.withLock { () -> (Gate?, Bool, String?) in
+        let (gate, honoursCancellation, failure) = lock.withLock { () -> (Gate?, Bool, (any Error)?) in
             defer { nextPerformFailure = nil }
             return (self.gate, gateHonoursCancellation, nextPerformFailure)
         }
         if let gate, await !gate.opened(honouringCancellation: honoursCancellation) {
             throw CancellationError()
         }
-        if let failure { throw FakeFailure(failure) }
+        if let failure { throw failure }
         let (clock, seconds) = lock.withLock { (self.clock, performSeconds) }
         clock?.advance(by: seconds)
         performed.append(action)

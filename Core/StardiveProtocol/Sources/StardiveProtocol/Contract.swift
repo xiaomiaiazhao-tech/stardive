@@ -167,6 +167,9 @@ public struct CompletedStep: Sendable, Equatable {
 }
 
 public struct ModelRequest: Sendable {
+    public var uiOnly = false
+    /// Optional design reference. Never a source of tap targets.
+    public var referenceJPEG: Data? = nil
     /// What the user asked for, with any later corrections appended on new lines.
     public var instruction: String
     public var observation: Observation
@@ -263,4 +266,11 @@ public struct AgentStatus: Sendable, Equatable {
         self.detail = detail
         self.countdown = countdown
     }
+}
+
+/// A refused launch with a fresh, read-only view. Never replay the original action.
+public struct LaunchEvidence: Error, Sendable, CustomStringConvertible {
+    public let screen: Observation
+    public init(screen: Observation) { self.screen = screen }
+    public var description: String { "App launch was not confirmed" }
 }
